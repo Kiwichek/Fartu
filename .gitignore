@@ -1,0 +1,6 @@
+/target/
+**/*.rs.bk
+*.pdb
+fortuna.log
+fortuna.toml
+.DS_Store

@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fortuna-core",
+    "crates/fortuna-image",
+    "crates/fortuna-device",
+    "crates/fortuna-boot",
+    "crates/fortuna-platform",
+    "crates/fortuna-i18n",
+    "crates/fortuna-updater",
+    "crates/fortuna-log",
+    "crates/fortuna-cli",
+    "apps/fortuna-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Kiwichek"]
+license = "Proprietary"
+repository = "https://github.com/Kiwichek/Fartu"
+rust-version = "1.85"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+sha2 = "0.10"
+md-5 = "0.10"
+flume = "0.12"
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+eframe = { version = "0.37", features = ["default_fonts"] }
+egui = "0.37"
+rfd = "0.18"
+windows-sys = "0.61"
+libc = "0.2"
+
+fortuna-core = { path = "crates/fortuna-core" }
+fortuna-image = { path = "crates/fortuna-image" }
+fortuna-device = { path = "crates/fortuna-device" }
+fortuna-boot = { path = "crates/fortuna-boot" }
+fortuna-platform = { path = "crates/fortuna-platform" }
+fortuna-i18n = { path = "crates/fortuna-i18n" }
+fortuna-updater = { path = "crates/fortuna-updater" }
+fortuna-log = { path = "crates/fortuna-log" }

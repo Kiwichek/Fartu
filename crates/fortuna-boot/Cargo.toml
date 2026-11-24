@@ -1,0 +1,10 @@
+[package]
+name = "fortuna-boot"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fortuna-core.workspace = true

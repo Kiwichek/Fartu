@@ -1,0 +1,23 @@
+mod app;
+
+use app::FortunaApp;
+use fortuna_core::load_settings;
+
+fn main() -> eframe::Result<()> {
+    let _ = fortuna_log::init(&fortuna_log::default_log_dir());
+    let settings = load_settings().unwrap_or_default();
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([980.0, 700.0])
+            .with_min_inner_size([760.0, 540.0])
+            .with_title("Fortuna"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Fortuna",
+        options,
+        Box::new(move |_ctx| Ok(Box::new(FortunaApp::new(settings)))),
+    )
+}

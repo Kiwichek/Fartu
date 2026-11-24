@@ -1,0 +1,22 @@
+[package]
+name = "fortuna-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "fortuna"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+tracing.workspace = true
+fortuna-core.workspace = true
+fortuna-device.workspace = true
+fortuna-image.workspace = true
+fortuna-boot.workspace = true
+fortuna-platform.workspace = true
+fortuna-updater.workspace = true
+fortuna-log.workspace = true

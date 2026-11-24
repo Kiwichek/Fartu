@@ -1,0 +1,26 @@
+[package]
+name = "fortuna-gui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "fortuna-gui"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
+flume.workspace = true
+tracing.workspace = true
+fortuna-core.workspace = true
+fortuna-device.workspace = true
+fortuna-image.workspace = true
+fortuna-boot.workspace = true
+fortuna-platform.workspace = true
+fortuna-i18n.workspace = true
+fortuna-updater.workspace = true
+fortuna-log.workspace = true
