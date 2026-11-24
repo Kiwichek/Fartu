@@ -73,6 +73,7 @@ enum ModeArg {
 enum SchemeArg {
     Mbr,
     Gpt,
+    GptEsp,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -186,6 +187,7 @@ fn run(cli: Cli) -> Result<()> {
         scheme: match cli.scheme {
             SchemeArg::Mbr => PartitionScheme::Mbr,
             SchemeArg::Gpt => PartitionScheme::Gpt,
+            SchemeArg::GptEsp => PartitionScheme::GptEsp,
         },
         fs: match cli.fs {
             FsArg::Fat32 => TargetFs::Fat32,
@@ -231,6 +233,13 @@ fn run(cli: Cli) -> Result<()> {
             .map(|hash| format!("\nSHA/MD5: {hash}"))
             .unwrap_or_default()
     );
+    for (stage, duration) in report.timings.stages() {
+        println!(
+            "{} — {:.3} s",
+            fortuna_i18n::tr(fortuna_i18n::Language::Ru, stage),
+            duration.as_secs_f64()
+        );
+    }
     Ok(())
 }
 

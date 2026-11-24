@@ -228,6 +228,13 @@ impl FortunaApp {
                 if let Some(hash) = &report.hash {
                     self.push_log(format!("Хэш образа: {hash}"));
                 }
+                for (stage, duration) in report.timings.stages() {
+                    self.push_log(format!(
+                        "{} — {:.3} s",
+                        self.text(stage),
+                        duration.as_secs_f64()
+                    ));
+                }
                 self.report = Some(report);
                 self.status = self.text("write_done").to_string();
                 self.state = AppState::Idle;
@@ -429,6 +436,11 @@ impl eframe::App for FortunaApp {
                                 &mut self.settings.scheme,
                                 PartitionScheme::Gpt,
                                 PartitionScheme::Gpt.to_string(),
+                            );
+                            ui.selectable_value(
+                                &mut self.settings.scheme,
+                                PartitionScheme::GptEsp,
+                                PartitionScheme::GptEsp.to_string(),
                             );
                         });
                     if self.settings.mode == WriteMode::Iso {

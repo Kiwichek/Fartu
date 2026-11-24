@@ -2,10 +2,11 @@
 //! Поддерживает короткие и длинные (VFAT LFN) имена, цепочки кластеров,
 //! резервные копии загрузочного сектора и FSInfo.
 
-use fortuna_core::{FortunaError, Result};
+use fortuna_core::{FortunaError, Result, WriteTimings};
 use fortuna_image::IsoEntry;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::time::Instant;
 
 const SECTOR: u64 = 512;
 const END_CHAIN: u32 = 0x0fff_ffff;
@@ -285,16 +286,20 @@ impl<'a> Fat32Writer<'a> {
         &mut self,
         iso: &mut std::fs::File,
         verify: bool,
+        timings: &mut WriteTimings,
         on_progress: &mut impl FnMut(bool, u64, u64) -> Result<()>,
     ) -> Result<u64> {
+        let metadata_started = Instant::now();
         self.write_boot_sectors()?;
+        let boot_elapsed = metadata_started.elapsed();
         let total = self
             .nodes
             .iter()
             .filter(|node| !node.is_dir)
             .map(|node| node.size)
             .sum();
-        self.transfer(iso, false, total, on_progress)?;
+        self.transfer(iso, false, total, timings, on_progress)?;
+        let metadata_started = Instant::now();
         let cluster_bytes = (self.spc * SECTOR) as usize;
         for index in 0..self.nodes.len() {
             if self.nodes[index].is_dir {
@@ -303,9 +308,14 @@ impl<'a> Fat32Writer<'a> {
         }
         self.write_fat()?;
         self.write_fsinfo()?;
+        timings.metadata = Some(boot_elapsed + metadata_started.elapsed());
+        let sync_started = Instant::now();
         self.target.sync_all()?;
+        timings.sync += sync_started.elapsed();
         if verify {
-            self.transfer(iso, true, total, on_progress)?;
+            let verify_started = Instant::now();
+            self.transfer(iso, true, total, timings, on_progress)?;
+            timings.verification = Some(verify_started.elapsed());
         }
         Ok(total)
     }
@@ -315,6 +325,7 @@ impl<'a> Fat32Writer<'a> {
         iso: &mut std::fs::File,
         verify: bool,
         total: u64,
+        timings: &mut WriteTimings,
         on_progress: &mut impl FnMut(bool, u64, u64) -> Result<()>,
     ) -> Result<()> {
         // Все цепочки файлов выделены непрерывно. Последний сектор дополняется нулями.
@@ -342,7 +353,11 @@ impl<'a> Fat32Writer<'a> {
             while remaining > 0 {
                 let want = remaining.min(buffer.len() as u64) as usize;
                 let aligned = want.next_multiple_of(SECTOR as usize);
+                let read_started = (!verify).then(Instant::now);
                 source.read_exact(&mut buffer[..want])?;
+                if let Some(started) = read_started {
+                    timings.source_read += started.elapsed();
+                }
                 if verify {
                     self.target.read_exact(&mut actual[..aligned])?;
                     if actual[..want] != buffer[..want] {
@@ -353,7 +368,9 @@ impl<'a> Fat32Writer<'a> {
                     }
                 } else {
                     buffer[want..aligned].fill(0);
+                    let write_started = Instant::now();
                     self.target.write_all(&buffer[..aligned])?;
+                    timings.target_write += write_started.elapsed();
                 }
                 remaining -= want as u64;
                 done += want as u64;
@@ -366,10 +383,7 @@ impl<'a> Fat32Writer<'a> {
     fn write_directory(&mut self, index: usize, cluster_bytes: usize) -> Result<()> {
         let mut entries: Vec<[u8; 32]> = Vec::new();
         if index == 0 {
-            let mut volume = [0u8; 32];
-            volume[..11].copy_from_slice(&self.label);
-            volume[11] = 0x08;
-            entries.push(volume);
+            entries.push(main_entry(&self.label, 0x08, 0, 0));
         } else {
             let node = &self.nodes[index];
             let parent_cluster = if node.parent == 0 {
@@ -550,6 +564,12 @@ fn main_entry(short: &[u8; 11], attr: u8, cluster: u32, size: u32) -> [u8; 32] {
     let mut entry = [0u8; 32];
     entry[..11].copy_from_slice(short);
     entry[11] = attr;
+    // Sources without timestamps get the first valid FAT date, 1980-01-01.
+    // A zero modification date has invalid month and day fields.
+    let date = 0x0021u16.to_le_bytes();
+    for offset in [16, 18, 24] {
+        entry[offset..offset + 2].copy_from_slice(&date);
+    }
     entry[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
     entry[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
     entry[28..32].copy_from_slice(&size.to_le_bytes());

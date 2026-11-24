@@ -13,6 +13,16 @@ pub fn lock_target(path: &Path, expected_size: u64) -> Result<Vec<File>> {
     Ok(Vec::new())
 }
 
+/// Уведомить Windows об изменении таблицы разделов после снятия блокировок.
+pub fn refresh_target(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if fortuna_core::is_windows_physical_disk(path) {
+        return windows::refresh_target(path);
+    }
+    let _ = path;
+    Ok(())
+}
+
 /// Получить список дисков, доступных для записи.
 pub fn list_devices(include_internal: bool) -> Result<Vec<DeviceInfo>> {
     let mut devices = platform_devices(include_internal)?;
@@ -39,7 +49,7 @@ fn platform_devices(_include_internal: bool) -> Result<Vec<DeviceInfo>> {
 mod windows {
     mod locks;
     use fortuna_core::{DeviceInfo, Result};
-    pub use locks::lock_target;
+    pub use locks::{lock_target, refresh_target};
     use std::ffi::{OsStr, c_void};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;

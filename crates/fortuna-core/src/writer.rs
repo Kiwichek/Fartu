@@ -1,7 +1,9 @@
 //! Движок побайтовой записи DD и общие операции с файлами.
 
 use crate::error::{FortunaError, Result};
-use crate::types::{HashAlgorithm, Progress, WriteEvent, WriteOptions, WriteReport, WriteStage};
+use crate::types::{
+    HashAlgorithm, Progress, WriteEvent, WriteOptions, WriteReport, WriteStage, WriteTimings,
+};
 use md5::{Digest, Md5};
 use sha2::Sha256;
 use std::fs::{File, OpenOptions};
@@ -182,6 +184,7 @@ pub fn write_report(
     verified: bool,
 ) -> WriteReport {
     WriteReport {
+        timings: WriteTimings::default(),
         bytes,
         average_speed: bytes as f64 / elapsed.as_secs_f64().max(1e-6),
         elapsed,
@@ -234,18 +237,31 @@ fn write_dd_inner<S: Read + Seek, T: Read + Write + Seek>(
     let mut buffer = vec![0u8; CHUNK];
     let mut written = 0u64;
     let mut last_emit = Instant::now();
+    let mut timings = WriteTimings {
+        preparation: started.elapsed(),
+        inline_hash: (options.hash != HashAlgorithm::None).then_some(Duration::ZERO),
+        ..Default::default()
+    };
 
     while written < total {
         let want = (total - written).min(CHUNK as u64) as usize;
+        let read_started = Instant::now();
         let read = read_full(source, &mut buffer[..want])?;
+        timings.source_read += read_started.elapsed();
         if read != want {
             return Err(FortunaError::InvalidImage(format!(
                 "образ оборвался: прочитано {} из {total} байт",
                 written + read as u64
             )));
         }
+        let write_started = Instant::now();
         target.write_all(&buffer[..read])?;
-        hasher.update(&buffer[..read]);
+        timings.target_write += write_started.elapsed();
+        if let Some(elapsed) = &mut timings.inline_hash {
+            let hash_started = Instant::now();
+            hasher.update(&buffer[..read]);
+            *elapsed += hash_started.elapsed();
+        }
         written += read as u64;
 
         if last_emit.elapsed() >= Duration::from_millis(100) || written == total {
@@ -263,12 +279,20 @@ fn write_dd_inner<S: Read + Seek, T: Read + Write + Seek>(
         }
     }
 
+    let sync_started = Instant::now();
     target.flush()?;
     sync(target)?;
+    timings.sync = sync_started.elapsed();
+
+    let hash_started = Instant::now();
     let hash = hasher.finish();
+    if let Some(elapsed) = &mut timings.inline_hash {
+        *elapsed += hash_started.elapsed();
+    }
 
     let mut verified = false;
     if options.verify {
+        let verify_started = Instant::now();
         send(
             &mut on_event,
             WriteEvent::Message("Проверка записанных данных".to_string()),
@@ -301,10 +325,12 @@ fn write_dd_inner<S: Read + Seek, T: Read + Write + Seek>(
                 )?;
             }
         }
+        timings.verification = Some(verify_started.elapsed());
         verified = true;
     }
 
-    let report = write_report(written, started.elapsed(), hash, verified);
+    let mut report = write_report(written, started.elapsed(), hash, verified);
+    report.timings = timings;
     let _ = on_event(WriteEvent::Finished(report.clone()));
     Ok(report)
 }
@@ -390,6 +416,9 @@ mod tests {
 
         assert_eq!(target.into_inner(), data);
         assert!(report.verified);
+        assert!(report.timings.verification.is_some());
+        assert!(report.timings.inline_hash.is_some());
+        assert!(report.timings.image_hash.is_none());
         assert!(report.hash.is_some_and(|hash| hash.len() == 64));
         assert!(matches!(events.last(), Some(WriteEvent::Finished(_))));
     }

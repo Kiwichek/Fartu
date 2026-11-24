@@ -5,7 +5,7 @@
 ## Режимы записи
 
 - **DD** побайтово переносит образ. Подходит для RAW и гибридных Linux ISO. Загрузка зависит от загрузчика в исходном образе.
-- **ISO** создаёт MBR или GPT с FAT32 и переносит файлы из ISO9660 или UDF. Для загрузки в UEFI нужен подходящий файл `EFI/BOOT/BOOT*.EFI` в исходном образе. Legacy BIOS/CSM в этом режиме пока не поддерживается.
+- **ISO** создаёт MBR или GPT с FAT32 и переносит файлы из ISO9660 или UDF. Для загрузки в UEFI нужен подходящий файл `EFI/BOOT/BOOT*.EFI` в исходном образе. Обычный GPT создаёт видимый в Windows том FAT32. Для прошивок, которым нужен EFI System Partition, доступен отдельный профиль GPT ESP (в CLI `--scheme gpt-esp`). Windows скрывает такой раздел из Проводника. Legacy BIOS/CSM в этом режиме пока не поддерживается.
 - Оба режима поддерживают отмену, SHA-256 или MD5 и проверку записанных данных. В режиме ISO проверяются данные файлов, а хэш считается для исходного образа.
 
 Если `sources/install.wim` превышает предел FAT32 в 4 ГиБ минус 1 байт, Fortuna подготавливает части `.swm` во временном каталоге перед записью. На Windows используется системный DISM, на Linux нужен `/usr/bin/wimlib-imagex` из пакета `wimtools`. Для подготовки нужны место под WIM и его части и права на запуск соответствующей утилиты. [DISM](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/split-a-windows-image--wim--file-to-span-across-multiple-dvds?view=windows-11) · [wimlib](https://www.wimlib.net/)

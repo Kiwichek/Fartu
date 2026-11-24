@@ -13,8 +13,8 @@ use windows_sys::Win32::Storage::FileSystem::{FindFirstVolumeW, FindNextVolumeW,
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     DISK_EXTENT, DISK_GEOMETRY, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
-    IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER,
-    VOLUME_DISK_EXTENTS,
+    IOCTL_DISK_GET_DRIVE_GEOMETRY, IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+    STORAGE_DEVICE_NUMBER, VOLUME_DISK_EXTENTS,
 };
 
 const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
@@ -85,6 +85,13 @@ pub fn lock_target(path: &Path, expected_size: u64) -> Result<Vec<File>> {
         }
     }
     Ok(volumes)
+}
+
+pub fn refresh_target(path: &Path) -> io::Result<()> {
+    let path = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    let disk = open_file(path, GENERIC_READ | GENERIC_WRITE)?;
+    query::<u8>(&disk, IOCTL_DISK_UPDATE_PROPERTIES, &mut [])?;
+    Ok(())
 }
 
 fn on_disk(volume: &File, number: u32) -> io::Result<bool> {

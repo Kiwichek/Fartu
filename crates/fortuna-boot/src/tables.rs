@@ -5,6 +5,10 @@ use std::io::{Seek, SeekFrom, Write};
 
 pub const SECTOR: u64 = 512;
 
+const BASIC_DATA_GUID: [u8; 16] = [
+    0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7,
+];
+
 const ESP_GUID: [u8; 16] = [
     0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
 ];
@@ -71,8 +75,12 @@ pub fn write_mbr<T: Write + Seek>(target: &mut T, total_sectors: u64) -> Result<
     Ok((start, size))
 }
 
-/// Создать GPT с одним ESP-разделом и защитным MBR.
-pub fn write_gpt<T: Write + Seek>(target: &mut T, total_sectors: u64) -> Result<(u64, u64)> {
+/// Создать GPT с одним FAT32-разделом и защитным MBR.
+pub fn write_gpt<T: Write + Seek>(
+    target: &mut T,
+    total_sectors: u64,
+    esp: bool,
+) -> Result<(u64, u64)> {
     let (start, size) = layout(PartitionScheme::Gpt, total_sectors)?;
     let last = total_sectors - 1;
     let last_usable = start + size - 1;
@@ -90,7 +98,7 @@ pub fn write_gpt<T: Write + Seek>(target: &mut T, total_sectors: u64) -> Result<
     // Массив записей (128 entries × 128 bytes).
     let mut entries = vec![0u8; 128 * 128];
     let partition = &mut entries[0..128];
-    partition[0..16].copy_from_slice(&ESP_GUID);
+    partition[0..16].copy_from_slice(if esp { &ESP_GUID } else { &BASIC_DATA_GUID });
     partition[16..32].copy_from_slice(&uuid::Uuid::new_v4().to_bytes_le());
     put_u64(partition, 32, start);
     put_u64(partition, 40, last_usable);

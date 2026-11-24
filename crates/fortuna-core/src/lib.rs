@@ -10,7 +10,7 @@ pub use config::{AppSettings, config_path, load as load_settings, save as save_s
 pub use error::{FortunaError, Result};
 pub use types::{
     DeviceInfo, HashAlgorithm, ImageInfo, ImageKind, PartitionScheme, Progress, TargetFs,
-    WriteEvent, WriteMode, WriteOptions, WriteReport, WriteStage, format_size,
+    WriteEvent, WriteMode, WriteOptions, WriteReport, WriteStage, WriteTimings, format_size,
 };
 pub use writer::{write_dd, write_dd_to_path, write_report};
 

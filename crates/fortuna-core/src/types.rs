@@ -28,13 +28,16 @@ pub enum PartitionScheme {
     Mbr,
     /// Современный UEFI, ESP-раздел.
     Gpt,
+    /// GPT с системным EFI-разделом для прошивок, требующих ESP.
+    GptEsp,
 }
 
 impl fmt::Display for PartitionScheme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Mbr => "MBR (UEFI)",
-            Self::Gpt => "GPT (UEFI)",
+            Self::Gpt => "GPT (FAT32)",
+            Self::GptEsp => "GPT (EFI System Partition)",
         })
     }
 }
@@ -202,8 +205,41 @@ impl Progress {
     }
 }
 
+/// Wall-clock durations for sequential phases and I/O calls during copying.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WriteTimings {
+    pub preparation: Duration,
+    pub wim: Option<Duration>,
+    pub image_hash: Option<Duration>,
+    pub source_read: Duration,
+    pub target_write: Duration,
+    pub inline_hash: Option<Duration>,
+    pub metadata: Option<Duration>,
+    pub sync: Duration,
+    pub verification: Option<Duration>,
+}
+
+impl WriteTimings {
+    pub fn stages(&self) -> impl Iterator<Item = (&'static str, Duration)> {
+        [
+            ("timing_preparation", Some(self.preparation)),
+            ("timing_wim", self.wim),
+            ("timing_image_hash", self.image_hash),
+            ("timing_source_read", Some(self.source_read)),
+            ("timing_target_write", Some(self.target_write)),
+            ("timing_inline_hash", self.inline_hash),
+            ("timing_metadata", self.metadata),
+            ("timing_sync", Some(self.sync)),
+            ("timing_verification", self.verification),
+        ]
+        .into_iter()
+        .filter_map(|(stage, duration)| duration.map(|duration| (stage, duration)))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WriteReport {
+    pub timings: WriteTimings,
     pub bytes: u64,
     pub elapsed: Duration,
     pub average_speed: f64,

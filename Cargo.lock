@@ -1401,6 +1401,7 @@ dependencies = [
  "fortuna-boot",
  "fortuna-core",
  "fortuna-device",
+ "fortuna-i18n",
  "fortuna-image",
  "fortuna-log",
  "fortuna-platform",

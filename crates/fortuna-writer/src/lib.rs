@@ -11,13 +11,28 @@ pub fn write_image(
     device: &Path,
     device_size: u64,
     options: &WriteOptions,
-    on_event: impl FnMut(WriteEvent) -> ControlFlow<()>,
+    mut on_event: impl FnMut(WriteEvent) -> ControlFlow<()>,
 ) -> Result<WriteReport> {
-    let _volumes = fortuna_device::lock_target(device, device_size)?;
-    match options.mode {
+    let volumes = fortuna_device::lock_target(device, device_size)?;
+    let mut progress = |event| match event {
+        WriteEvent::Finished(_) => ControlFlow::Continue(()),
+        event => on_event(event),
+    };
+    let result = match options.mode {
         WriteMode::Dd => {
-            write_dd_to_path_bounded(image, device, Some(device_size), options, on_event)
+            write_dd_to_path_bounded(image, device, Some(device_size), options, &mut progress)
         }
-        WriteMode::Iso => fortuna_boot::write_iso(image, device, device_size, options, on_event),
+        WriteMode::Iso => {
+            fortuna_boot::write_iso(image, device, device_size, options, &mut progress)
+        }
+    };
+    drop(volumes);
+    let report = result?;
+    if let Err(error) = fortuna_device::refresh_target(device) {
+        let _ = on_event(WriteEvent::Message(format!(
+            "Данные записаны. Windows не обновила список разделов: {error}"
+        )));
     }
+    let _ = on_event(WriteEvent::Finished(report.clone()));
+    Ok(report)
 }

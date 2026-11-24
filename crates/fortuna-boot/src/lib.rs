@@ -6,8 +6,8 @@ mod wim;
 
 use fat32::Fat32Writer;
 use fortuna_core::{
-    FortunaError, PartitionScheme, Progress, Result, TargetFs, WriteEvent, WriteOptions,
-    WriteReport, WriteStage, write_report,
+    FortunaError, HashAlgorithm, PartitionScheme, Progress, Result, TargetFs, WriteEvent,
+    WriteOptions, WriteReport, WriteStage, WriteTimings, write_report,
 };
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -38,6 +38,7 @@ pub fn write_iso(
         return Err(FortunaError::PermissionDenied);
     }
     let started = Instant::now();
+    let mut timings = WriteTimings::default();
     let total_sectors = target_size / tables::SECTOR;
     let (partition_lba, partition_sectors) = tables::layout(options.scheme, total_sectors)?;
     let mut iso = fortuna_core::open_image(source_iso)?;
@@ -61,7 +62,9 @@ pub fn write_iso(
             && options.wim_split
             && entry.path.eq_ignore_ascii_case("sources/install.wim")
         {
+            let wim_started = Instant::now();
             let output = wim::split(&mut entry.reader(&mut iso), entry.size, &mut on_event)?;
+            timings.wim = Some(wim_started.elapsed());
             for (name, path, size) in &output.parts {
                 fat.add_entry(
                     fortuna_image::IsoEntry {
@@ -80,7 +83,12 @@ pub fn write_iso(
     }
     fat.allocate()?;
 
+    timings.preparation = started.elapsed() - timings.wim.unwrap_or_default();
+    let hash_started = Instant::now();
     let hash = fortuna_core::hash_file(&mut iso, options.hash, &mut on_event)?;
+    if options.hash != HashAlgorithm::None {
+        timings.image_hash = Some(hash_started.elapsed());
+    }
     let mut progress = |verify, written, total| {
         send(
             &mut on_event,
@@ -97,15 +105,24 @@ pub fn write_iso(
         )
     };
     progress(false, 0, 0)?;
-    let bytes = fat.finish(&mut iso, options.verify, &mut progress)?;
+    let bytes = fat.finish(&mut iso, options.verify, &mut timings, &mut progress)?;
     drop(fat);
+    let metadata_started = Instant::now();
     match options.scheme {
         PartitionScheme::Mbr => tables::write_mbr(&mut device, total_sectors)?,
-        PartitionScheme::Gpt => tables::write_gpt(&mut device, total_sectors)?,
+        PartitionScheme::Gpt | PartitionScheme::GptEsp => tables::write_gpt(
+            &mut device,
+            total_sectors,
+            options.scheme == PartitionScheme::GptEsp,
+        )?,
     };
+    *timings.metadata.get_or_insert_default() += metadata_started.elapsed();
+    let sync_started = Instant::now();
     device.sync_all()?;
+    timings.sync += sync_started.elapsed();
     drop(split);
-    let report = write_report(bytes, started.elapsed(), hash, options.verify);
+    let mut report = write_report(bytes, started.elapsed(), hash, options.verify);
+    report.timings = timings;
     let _ = on_event(WriteEvent::Finished(report.clone()));
     Ok(report)
 }
@@ -155,7 +172,15 @@ mod tests {
     #[test]
     fn writes_valid_fat32_filesystem() {
         let iso = tempfile::NamedTempFile::new().unwrap();
-        iso.as_file().write_all(&synthetic_iso()).unwrap();
+        let mut image = synthetic_iso();
+        let directory = &mut image[20 * 2048 + 38..][..36];
+        directory[0] = 36;
+        directory[2..6].copy_from_slice(&22u32.to_le_bytes());
+        directory[10..14].copy_from_slice(&2048u32.to_le_bytes());
+        directory[25] = 0x02; // ISO9660 directory flag.
+        directory[32] = 3;
+        directory[33..36].copy_from_slice(b"DIR");
+        iso.as_file().write_all(&image).unwrap();
         let iso = iso.into_temp_path();
         let target = tempfile::NamedTempFile::new().unwrap();
         target.as_file().set_len(64 * 1024 * 1024).unwrap();
@@ -190,6 +215,18 @@ mod tests {
             .expect("HELLO не найден в корневом каталоге");
         let cluster = u16::from_le_bytes(entry[26..28].try_into().unwrap()) as u32
             | ((u16::from_le_bytes(entry[20..22].try_into().unwrap()) as u32) << 16);
+        let directory = root
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .find(|entry| &entry[..11] == b"DIR        ")
+            .expect("DIR не найден в корневом каталоге");
+        assert_eq!(directory[11], 0x10);
+        for record in [entry, directory, &root[..32]] {
+            for offset in [16, 18, 24] {
+                assert_eq!(&record[offset..offset + 2], &0x0021u16.to_le_bytes());
+            }
+        }
         let size = u32::from_le_bytes(entry[28..32].try_into().unwrap());
         assert_eq!(size, 512);
         assert!(cluster >= 2);
@@ -230,7 +267,12 @@ mod tests {
         let backup = read_sector(&mut file, last);
         let table_lba = u64::from_le_bytes(backup[72..80].try_into().unwrap());
         assert_eq!(table_lba, last - 32);
-        assert_eq!(read_sector(&mut file, 2), read_sector(&mut file, table_lba));
+        let entries = read_sector(&mut file, 2);
+        assert_eq!(entries, read_sector(&mut file, table_lba));
+        assert_eq!(
+            &entries[..16],
+            &uuid::uuid!("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7").to_bytes_le()
+        );
         let boot = read_sector(&mut file, 2048);
         assert_eq!(&boot[3..11], b"MSWIN4.1");
     }
@@ -335,7 +377,12 @@ mod tests {
         filesystem.allocate().unwrap();
         let mut iso = tempfile::tempfile().unwrap();
         filesystem
-            .finish(&mut iso, true, &mut |_, _, _| Ok(()))
+            .finish(
+                &mut iso,
+                true,
+                &mut WriteTimings::default(),
+                &mut |_, _, _| Ok(()),
+            )
             .unwrap();
         let boot = read_sector(&mut file, 2048);
         let reserved = u16::from_le_bytes(boot[14..16].try_into().unwrap()) as u64;
