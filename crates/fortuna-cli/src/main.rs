@@ -42,6 +42,10 @@ struct Cli {
     #[arg(long)]
     no_wim_split: bool,
 
+    /// Экспериментальная очередь DD в Windows с блоком 4 МиБ
+    #[arg(long, value_enum, value_name = "ГЛУБИНА")]
+    dd_queue_depth: Option<DdQueueDepth>,
+
     /// Вывести список устройств и выйти
     #[arg(long)]
     list_devices: bool,
@@ -67,6 +71,16 @@ struct Cli {
 enum ModeArg {
     Iso,
     Dd,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DdQueueDepth {
+    #[value(name = "1")]
+    One = 1,
+    #[value(name = "2")]
+    Two = 2,
+    #[value(name = "4")]
+    Four = 4,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -129,6 +143,19 @@ fn run(cli: Cli) -> Result<()> {
             None => println!("Обновлений нет"),
         }
         return Ok(());
+    }
+
+    if cli.dd_queue_depth.is_some() {
+        if !matches!(cli.mode, ModeArg::Dd) || cli.inspect {
+            return Err(FortunaError::InvalidImage(
+                "--dd-queue-depth требует запись в режиме --mode dd".into(),
+            ));
+        }
+        if !cfg!(windows) {
+            return Err(FortunaError::NotImplemented(
+                "асинхронная очередь DD доступна только в Windows",
+            ));
+        }
     }
 
     let image_path = cli
@@ -206,8 +233,13 @@ fn run(cli: Cli) -> Result<()> {
         wim_split: !cli.no_wim_split,
     };
 
-    let report =
-        fortuna_writer::write_image(&image_path, &device.path, device.size, &options, |event| {
+    let report = fortuna_writer::write_image_with_dd_queue(
+        &image_path,
+        &device.path,
+        device.size,
+        &options,
+        cli.dd_queue_depth.map(|depth| depth as u8),
+        |event| {
             match event {
                 WriteEvent::Progress(progress) => {
                     let percent = progress.fraction() * 100.0;
@@ -225,7 +257,8 @@ fn run(cli: Cli) -> Result<()> {
                 WriteEvent::Cancelled => println!("\nОтменено"),
             }
             ControlFlow::Continue(())
-        })?;
+        },
+    )?;
     println!(
         "Готово: {} за {:.1} c, {}/с{}",
         format_size(report.bytes),

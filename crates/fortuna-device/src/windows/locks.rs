@@ -72,8 +72,18 @@ pub fn lock_target(path: &Path, expected_size: u64) -> Result<Vec<File>> {
         let probe = open_file(volume, 0)?;
         if on_disk(&probe, number)? {
             let handle = open_file(volume, GENERIC_READ | GENERIC_WRITE)?;
-            query::<u8>(&handle, FSCTL_LOCK_VOLUME, &mut [])?;
-            query::<u8>(&handle, FSCTL_DISMOUNT_VOLUME, &mut [])?;
+            query::<u8>(&handle, FSCTL_LOCK_VOLUME, &mut []).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("не удалось заблокировать том {volume}: {error}"),
+                )
+            })?;
+            query::<u8>(&handle, FSCTL_DISMOUNT_VOLUME, &mut []).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("не удалось размонтировать том {volume}: {error}"),
+                )
+            })?;
             volumes.push(handle);
         }
         if unsafe { FindNextVolumeW(find, name.as_mut_ptr(), name.len() as u32) } == 0 {
