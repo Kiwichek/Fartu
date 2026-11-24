@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 fortuna-i18n.workspace = true
 clap.workspace = true
+terminal_size = "0.4"
 tracing.workspace = true
 fortuna-core.workspace = true
 fortuna-device.workspace = true

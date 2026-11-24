@@ -5,7 +5,7 @@ use fortuna_core::{
     FortunaError, HashAlgorithm, PartitionScheme, Result, TargetFs, WriteEvent, WriteMode,
     WriteOptions, format_size,
 };
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 
@@ -134,6 +134,9 @@ fn run(cli: Cli) -> Result<()> {
     let image_path = cli
         .image
         .ok_or_else(|| FortunaError::InvalidImage("укажите --image".to_string()))?;
+    if !cli.inspect && !cli.yes && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        show_loading_art()?;
+    }
     let image = if matches!(cli.mode, ModeArg::Dd) && !cli.inspect {
         fortuna_image::inspect_for_dd(&image_path)?
     } else {
@@ -241,6 +244,31 @@ fn run(cli: Cli) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn show_loading_art() -> io::Result<()> {
+    use terminal_size::{Height, Width, terminal_size};
+
+    const ART: &str = include_str!("../assets/fortuna-ascii.txt");
+    let rows: Vec<_> = ART.lines().map(str::as_bytes).collect();
+    let source_width = rows[0].len();
+    let source_height = rows.len();
+    let (Width(columns), Height(lines)) = terminal_size().unwrap_or((Width(80), Height(24)));
+
+    // Reserve rows for the loading message, image details, and confirmation.
+    let height = source_height
+        .min(usize::from(lines).saturating_sub(8))
+        .min(usize::from(columns).saturating_sub(1) * source_height / source_width);
+    let width = height * source_width / source_height;
+    let mut stdout = io::stdout().lock();
+    for y in 0..height {
+        let row = rows[y * source_height / height];
+        let line: Vec<_> = (0..width).map(|x| row[x * source_width / width]).collect();
+        stdout.write_all(&line)?;
+        stdout.write_all(b"\n")?;
+    }
+    writeln!(stdout, "\nПодготовка образа…")?;
+    stdout.flush()
 }
 
 fn confirm(device: &str, image: &str) -> Result<bool> {
