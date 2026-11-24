@@ -103,6 +103,7 @@ pub fn hash_file(
     let total = file.metadata()?.len();
     let mut buffer = vec![0; CHUNK];
     let mut written = 0;
+    let mut last_emit = Instant::now();
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
@@ -110,16 +111,29 @@ pub fn hash_file(
         }
         hasher.update(&buffer[..count]);
         written += count as u64;
-        send(
-            callback,
-            WriteEvent::Progress(Progress {
-                stage: crate::types::WriteStage::Preparing,
-                written,
-                total,
-                bytes_per_sec: 0.0,
-            }),
-        )?;
+        // Большой образ давал бы тысячи событий и столько же repaint в GUI.
+        if last_emit.elapsed() >= Duration::from_millis(100) {
+            send(
+                callback,
+                WriteEvent::Progress(Progress {
+                    stage: crate::types::WriteStage::Preparing,
+                    written,
+                    total,
+                    bytes_per_sec: 0.0,
+                }),
+            )?;
+            last_emit = Instant::now();
+        }
     }
+    send(
+        callback,
+        WriteEvent::Progress(Progress {
+            stage: crate::types::WriteStage::Preparing,
+            written,
+            total,
+            bytes_per_sec: 0.0,
+        }),
+    )?;
     let hash = hasher.finish();
     file.seek(SeekFrom::Start(position))?;
     Ok(hash)
@@ -554,6 +568,22 @@ mod tests {
         .unwrap();
         assert!(hash.is_some());
         assert_eq!(file.stream_position().unwrap(), 4);
+    }
+
+    #[test]
+    fn hash_file_throttles_progress_and_reports_final_position() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[0x5a; 8 * 1024 * 1024]).unwrap();
+        let mut events = Vec::new();
+        hash_file(&mut file, HashAlgorithm::Sha256, &mut |event| {
+            events.push(event);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert!(events.len() <= 10, "слишком много событий: {}", events.len());
+        assert!(
+            matches!(events.last(), Some(WriteEvent::Progress(progress)) if progress.written == progress.total)
+        );
     }
 
     #[test]

@@ -11,6 +11,8 @@ use fortuna_core::{
 };
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 fn send(callback: &mut impl FnMut(WriteEvent) -> ControlFlow<()>, event: WriteEvent) -> Result<()> {
@@ -85,11 +87,33 @@ pub fn write_iso(
 
     timings.preparation = started.elapsed() - timings.wim.unwrap_or_default();
     let hash_started = Instant::now();
-    let hash = fortuna_core::hash_file(&mut iso, options.hash, &mut on_event)?;
-    if options.hash != HashAlgorithm::None {
-        timings.image_hash = Some(hash_started.elapsed());
-    }
-    let mut progress = |verify, written, total| {
+    // Хэш всего образа считается в отдельном потоке на независимом дескрипторе:
+    // проход перекрывается с копированием файлов. try_clone() делит указатель
+    // чтения между дескрипторами, поэтому открываем файл заново.
+    let cancel_hash = Arc::new(AtomicBool::new(false));
+    let (hash_tx, hash_rx) = std::sync::mpsc::channel();
+    let hash_thread = if options.hash == HashAlgorithm::None {
+        None
+    } else {
+        let mut hash_iso = fortuna_core::open_image(source_iso)?;
+        let cancel = Arc::clone(&cancel_hash);
+        let algorithm = options.hash;
+        Some(std::thread::Builder::new().name("fortuna-iso-hash".into()).spawn(move || {
+            fortuna_core::hash_file(&mut hash_iso, algorithm, &mut |event| {
+                if cancel.load(Ordering::Relaxed) {
+                    ControlFlow::Break(())
+                } else {
+                    let _ = hash_tx.send(event);
+                    ControlFlow::Continue(())
+                }
+            })
+        })?)
+    };
+
+    let mut progress = |verify, written, total| -> Result<()> {
+        while let Ok(event) = hash_rx.try_recv() {
+            send(&mut on_event, event)?;
+        }
         send(
             &mut on_event,
             WriteEvent::Progress(Progress {
@@ -105,7 +129,28 @@ pub fn write_iso(
         )
     };
     progress(false, 0, 0)?;
-    let bytes = fat.finish(&mut iso, options.verify, &mut timings, &mut progress)?;
+    let result = fat.finish(&mut iso, options.verify, &mut timings, &mut progress);
+    if result.is_err() {
+        // Отмена или ошибка записи: останавливаем хэш, чтобы не читать образ зря.
+        cancel_hash.store(true, Ordering::Relaxed);
+    }
+    let hash = match hash_thread {
+        Some(thread) if result.is_ok() => thread.join().map_err(|_| {
+            FortunaError::Io(std::io::Error::other("поток хэширования ISO завершился паникой"))
+        })??,
+        Some(thread) => {
+            let _ = thread.join();
+            None
+        }
+        None => None,
+    };
+    while let Ok(event) = hash_rx.try_recv() {
+        let _ = send(&mut on_event, event);
+    }
+    if options.hash != HashAlgorithm::None {
+        timings.image_hash = Some(hash_started.elapsed());
+    }
+    let bytes = result?;
     drop(fat);
     let metadata_started = Instant::now();
     match options.scheme {
@@ -507,5 +552,41 @@ mod tests {
             },
         );
         assert!(matches!(result, Err(FortunaError::InvalidImage(_))));
+    }
+
+    #[test]
+    fn iso_hashes_whole_image_and_throttles_preparing_events() {
+        let iso = tempfile::NamedTempFile::new().unwrap();
+        iso.as_file().write_all(&synthetic_iso()).unwrap();
+        let iso = iso.into_temp_path();
+        let target = tempfile::NamedTempFile::new().unwrap();
+        target.as_file().set_len(64 * 1024 * 1024).unwrap();
+        let options = WriteOptions {
+            hash: HashAlgorithm::Sha256,
+            ..WriteOptions::default()
+        };
+        let mut preparing = 0;
+        let report = write_iso(&iso, target.path(), 64 * 1024 * 1024, &options, |event| {
+            if matches!(
+                event,
+                WriteEvent::Progress(Progress {
+                    stage: WriteStage::Preparing,
+                    ..
+                })
+            ) {
+                preparing += 1;
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert!(preparing <= 2, "слишком много событий хэша: {preparing}");
+
+        let mut file = File::open(&iso).unwrap();
+        let expected = fortuna_core::hash_file(&mut file, HashAlgorithm::Sha256, &mut |_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(report.hash, expected);
+        assert!(report.hash.as_deref().is_some_and(|hash| hash.len() == 64));
     }
 }

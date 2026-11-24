@@ -447,6 +447,7 @@ impl<'a> Fat32Writer<'a> {
         let mut expected = vec![0; 1024 * 1024];
         let mut actual = vec![0; expected.len()];
         let mut done = 0;
+        let mut last_emit = Instant::now();
         on_progress(true, done, total)?;
         for node in self
             .nodes
@@ -471,7 +472,10 @@ impl<'a> Fat32Writer<'a> {
                     }
                     remaining -= len as u64;
                     done += len as u64;
-                    on_progress(true, done, total)?;
+                    if last_emit.elapsed() >= Duration::from_millis(100) || remaining == 0 {
+                        on_progress(true, done, total)?;
+                        last_emit = Instant::now();
+                    }
                 }
                 Ok(())
             })?;

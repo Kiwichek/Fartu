@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct SplitImage {
     _directory: tempfile::TempDir,
@@ -52,20 +52,24 @@ pub fn split(
     let mut extracted = File::create(&source)?;
     let mut buffer = vec![0; 1024 * 1024];
     let mut remaining = size;
+    let mut last_emit = Instant::now();
     while remaining > 0 {
         let count = remaining.min(buffer.len() as u64) as usize;
         iso.read_exact(&mut buffer[..count])?;
         extracted.write_all(&buffer[..count])?;
         remaining -= count as u64;
-        send(
-            on_event,
-            WriteEvent::Progress(fortuna_core::Progress {
-                stage: fortuna_core::WriteStage::Preparing,
-                written: size - remaining,
-                total: size,
-                bytes_per_sec: 0.0,
-            }),
-        )?;
+        if last_emit.elapsed() >= Duration::from_millis(100) || remaining == 0 {
+            send(
+                on_event,
+                WriteEvent::Progress(fortuna_core::Progress {
+                    stage: fortuna_core::WriteStage::Preparing,
+                    written: size - remaining,
+                    total: size,
+                    bytes_per_sec: 0.0,
+                }),
+            )?;
+            last_emit = Instant::now();
+        }
     }
     drop(extracted);
     send(
