@@ -32,7 +32,7 @@ cargo test --workspace
 
 Загрузочный MBR-код уже собран в `crates/fortuna-boot/src/mbr.bin`, поэтому NASM
 для сборки не нужен. Исходник — `crates/fortuna-boot/bootasm/mbr.asm`; чтобы
-пересобрать, используйте NASM из `third_lib/nasm` (каталог не попадает в git):
+пересобрать, используйте NASM из `third_lib/nasm` (лежит прямо в репозитории):
 
 ```
 third_lib\nasm\nasm.exe -f bin crates\fortuna-boot\bootasm\mbr.asm -o crates\fortuna-boot\src\mbr.bin
