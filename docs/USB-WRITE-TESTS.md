@@ -18,7 +18,7 @@
 - Повторная запись того же образа на Kingston завершилась за 59,5 с по отчёту движка. Запись данных заняла 49,223 с, проверка прошла за 6,490 с.
 - Windows автоматически показала том `FORTUNA (D:)`. Из обычного сеанса PowerShell удалось перечислить файлы в корне и подкаталогах `efi\boot` и `setup`.
 - Тест FAT32 проверяет даты файлов, каталогов и записи метки тома. Тест GPT проверяет тип видимого раздела и совпадение основной и резервной таблиц.
-- `cargo test --locked --workspace` — 16 тестов прошли. `cargo clippy --locked --workspace --all-targets -- -D warnings` и сборка CLI в release прошли.
+- `cargo test --locked --workspace` — 21 тест прошёл. `cargo clippy --locked --workspace --all-targets -- -D warnings` и сборка CLI в release прошли.
 
 Загрузку с USB и скорость Rufus в этом прогоне не проверяли.
 

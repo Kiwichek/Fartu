@@ -55,7 +55,16 @@ pub fn inspect(path: &Path) -> Result<ImageInfo> {
     let mut notes = Vec::new();
 
     let descriptor = primary_descriptor(&mut file)?;
-    let udf_image = udf::read(&mut file)?;
+    // Гибридные ISO/UDF-образы могут иметь повреждённую UDF-часть при
+    // полностью корректном ISO9660. Не теряем такой образ из-за ошибки UDF.
+    let udf_image = match udf::read(&mut file) {
+        Ok(image) => image,
+        Err(error) if descriptor.is_some() => {
+            notes.push(format!("UDF не прочитан, используется ISO9660: {error}"));
+            None
+        }
+        Err(error) => return Err(error),
+    };
     if descriptor.is_none() && udf_image.is_none() {
         return Ok(raw_image(
             path,
@@ -64,14 +73,17 @@ pub fn inspect(path: &Path) -> Result<ImageInfo> {
         ));
     }
 
-    let (label, entries) = if let Some(udf) = udf_image {
-        (udf.label, udf.entries)
-    } else {
-        let descriptor = descriptor.unwrap();
-        (
-            clean_identifier(&descriptor[40..72]),
-            iso_entries(&mut file, &descriptor)?,
-        )
+    let (label, entries) = match udf_image {
+        Some(udf) => (udf.label, udf.entries),
+        None => {
+            let descriptor = descriptor.ok_or_else(|| {
+                FortunaError::InvalidImage("не найден основной дескриптор ISO9660".into())
+            })?;
+            (
+                clean_identifier(&descriptor[40..72]),
+                iso_entries(&mut file, &descriptor)?,
+            )
+        }
     };
 
     let wim = entries
@@ -87,7 +99,7 @@ pub fn inspect(path: &Path) -> Result<ImageInfo> {
     let looks_linux = entries.iter().any(|entry| {
         let lower = entry.path.to_ascii_lowercase();
         lower.contains("casper/")
-            || lower.contains("/live/")
+            || lower.contains("live/")
             || lower.contains("isolinux/")
             || lower.contains("syslinux/")
     });
@@ -155,10 +167,15 @@ pub fn list_entries(path: &Path) -> Result<Vec<IsoEntry>> {
 }
 
 pub fn read_entries(file: &mut File) -> Result<Vec<IsoEntry>> {
-    if let Some(udf) = udf::read(file)? {
-        return Ok(udf.entries);
+    let descriptor = primary_descriptor(file)?;
+    match udf::read(file) {
+        Ok(Some(udf)) => return Ok(udf.entries),
+        Ok(None) => {}
+        // ISO9660-дескриптор есть — читаем образ даже при битой UDF-части.
+        Err(_) if descriptor.is_some() => {}
+        Err(error) => return Err(error),
     }
-    let descriptor = primary_descriptor(file)?.ok_or_else(|| {
+    let descriptor = descriptor.ok_or_else(|| {
         FortunaError::InvalidImage("не найден основной дескриптор ISO9660".into())
     })?;
     iso_entries(file, &descriptor)
@@ -478,5 +495,33 @@ mod tests {
         let info = inspect(file.path()).unwrap();
         assert_eq!(info.kind, ImageKind::RawImage);
         assert!(!info.notes.is_empty());
+    }
+
+    #[test]
+    fn falls_back_to_iso_when_udf_is_corrupt() {
+        let mut image = vec![0u8; 24 * SECTOR];
+        let mut pvd = [0u8; SECTOR];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[80..84].copy_from_slice(&24u32.to_le_bytes());
+        pvd[128..130].copy_from_slice(&(SECTOR as u16).to_le_bytes());
+        let root = file_record(20, SECTOR as u32, "\x00", true);
+        pvd[156..156 + root.len()].copy_from_slice(&root);
+        put(16, &pvd, &mut image);
+
+        // UDF-дескриптор после PVD, но без валидной файловой системы.
+        let mut nsr = [0u8; SECTOR];
+        nsr[1..6].copy_from_slice(b"NSR02");
+        put(17, &nsr, &mut image);
+
+        let record = file_record(21, 512, "HELLO.TXT;1", false);
+        put(20, &record, &mut image);
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().write_all(&image).unwrap();
+        let info = inspect(file.path()).unwrap();
+        assert!(info.notes.iter().any(|note| note.contains("UDF")));
+        let entries = read_entries(file.as_file_mut()).unwrap();
+        assert!(entries.iter().any(|entry| entry.path == "HELLO.TXT"));
     }
 }

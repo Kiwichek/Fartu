@@ -181,6 +181,11 @@ fn run(cli: Cli) -> Result<()> {
     if cli.inspect {
         return Ok(());
     }
+    if matches!(cli.mode, ModeArg::Iso) && !matches!(cli.fs, FsArg::Fat32) {
+        return Err(FortunaError::NotImplemented(
+            "ISO-режим поддерживает только FAT32",
+        ));
+    }
 
     let device_key = cli
         .device

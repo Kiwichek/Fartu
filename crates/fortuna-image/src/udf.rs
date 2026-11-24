@@ -58,7 +58,10 @@ fn walk(
     }
     let mut cursor = DirCursor::START;
     while let Some(entry) = fs.readdir(directory, cursor).map_err(invalid)? {
-        let name = std::str::from_utf8(entry.name().as_bytes()).map_err(invalid)?;
+        // UDF-имена могут быть в кодировке ФС, а не в UTF-8. Display заменяет
+        // нечитаемые последовательности на U+FFFD и сохраняет остальной путь,
+        // вместо того чтобы отклонять весь образ.
+        let name = name_of(entry.name());
         if entries.len() >= 20_000 || entry.next_cursor().into_raw() <= cursor.into_raw() {
             return Err(invalid(
                 "слишком много записей или повреждён указатель каталога",
@@ -120,6 +123,10 @@ fn walk(
     Ok(())
 }
 
+fn name_of(name: &hadris_fs::Name) -> String {
+    name.to_string()
+}
+
 fn invalid(error: impl std::fmt::Display) -> FortunaError {
     FortunaError::InvalidImage(format!("UDF: {error}"))
 }
@@ -172,5 +179,13 @@ mod tests {
             .read_to_end(&mut data)
             .unwrap();
         assert_eq!(data, b"test-wim");
+    }
+
+    #[test]
+    fn non_utf8_names_do_not_reject_the_image() {
+        let name = hadris_fs::Name::from_bytes(&[0xff, 0xfe, b'A']);
+        let converted = name_of(name);
+        assert!(converted.contains('\u{fffd}'));
+        assert!(converted.ends_with('A'));
     }
 }

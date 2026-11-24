@@ -97,6 +97,7 @@ pub fn hash_file(
     if algorithm == HashAlgorithm::None {
         return Ok(None);
     }
+    let position = file.stream_position()?;
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = Hasher::new(algorithm);
     let total = file.metadata()?.len();
@@ -119,7 +120,9 @@ pub fn hash_file(
             }),
         )?;
     }
-    Ok(hasher.finish())
+    let hash = hasher.finish();
+    file.seek(SeekFrom::Start(position))?;
+    Ok(hash)
 }
 
 // Ограничивает объём одного чтения или записи.
@@ -538,6 +541,19 @@ mod tests {
         assert!(report.timings.image_hash.is_none());
         assert!(report.hash.is_some_and(|hash| hash.len() == 64));
         assert!(matches!(events.last(), Some(WriteEvent::Finished(_))));
+    }
+
+    #[test]
+    fn hash_file_preserves_stream_position() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"hello world").unwrap();
+        file.seek(SeekFrom::Start(4)).unwrap();
+        let hash = hash_file(&mut file, HashAlgorithm::Sha256, &mut |_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert!(hash.is_some());
+        assert_eq!(file.stream_position().unwrap(), 4);
     }
 
     #[test]

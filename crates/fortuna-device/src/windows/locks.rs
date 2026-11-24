@@ -28,7 +28,9 @@ impl Drop for VolumeSearch {
 }
 
 pub fn lock_target(path: &Path, expected_size: u64) -> Result<Vec<File>> {
-    let path = path.to_str().unwrap();
+    let path = path
+        .to_str()
+        .ok_or_else(|| FortunaError::DeviceNotFound(path.display().to_string()))?;
     let number: u32 = path
         .get(r"\\.\PhysicalDrive".len()..)
         .and_then(|number| number.parse().ok())
