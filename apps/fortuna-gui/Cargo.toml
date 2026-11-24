@@ -25,3 +25,6 @@ fortuna-i18n.workspace = true
 fortuna-updater.workspace = true
 fortuna-log.workspace = true
 fortuna-writer.workspace = true
+
+[build-dependencies]
+winresource = "0.1"
