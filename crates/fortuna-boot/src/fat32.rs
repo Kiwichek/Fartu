@@ -4,12 +4,15 @@
 
 use fortuna_core::{FortunaError, Result, WriteTimings};
 use fortuna_image::IsoEntry;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 const SECTOR: u64 = 512;
 const END_CHAIN: u32 = 0x0fff_ffff;
+const WRITE_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 
 struct Node {
     name: String,
@@ -21,6 +24,28 @@ struct Node {
     source: Option<PathBuf>,
     short: [u8; 11],
     lfn: Option<Vec<u16>>,
+}
+
+impl Node {
+    fn with_reader(
+        &self,
+        iso: &mut File,
+        read: impl FnOnce(&mut dyn Read) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(path) = &self.source {
+            read(&mut File::open(path)?)
+        } else {
+            read(&mut self.image_entry.as_ref().unwrap().reader(iso))
+        }
+    }
+}
+
+struct WriteBlock {
+    buffer: Vec<u8>,
+    offset: u64,
+    len: usize,
+    aligned_len: usize,
+    read_time: Duration,
 }
 
 pub struct Fat32Writer<'a> {
@@ -298,7 +323,7 @@ impl<'a> Fat32Writer<'a> {
             .filter(|node| !node.is_dir)
             .map(|node| node.size)
             .sum();
-        self.transfer(iso, false, total, timings, on_progress)?;
+        self.copy_files(iso, total, timings, on_progress)?;
         let metadata_started = Instant::now();
         let cluster_bytes = (self.spc * SECTOR) as usize;
         for index in 0..self.nodes.len() {
@@ -314,68 +339,142 @@ impl<'a> Fat32Writer<'a> {
         timings.sync += sync_started.elapsed();
         if verify {
             let verify_started = Instant::now();
-            self.transfer(iso, true, total, timings, on_progress)?;
+            self.verify_files(iso, total, on_progress)?;
             timings.verification = Some(verify_started.elapsed());
         }
         Ok(total)
     }
 
-    fn transfer(
+    fn copy_files(
         &mut self,
-        iso: &mut std::fs::File,
-        verify: bool,
+        iso: &mut File,
         total: u64,
         timings: &mut WriteTimings,
         on_progress: &mut impl FnMut(bool, u64, u64) -> Result<()>,
     ) -> Result<()> {
-        // Все цепочки файлов выделены непрерывно. Последний сектор дополняется нулями.
-        let mut buffer = vec![0; 1024 * 1024];
-        let mut actual = vec![0; buffer.len()];
+        on_progress(false, 0, total)?;
+        if total == 0 {
+            return Ok(());
+        }
+
+        let data_offset = self.cluster_offset(2);
+        let cluster_bytes = self.spc * SECTOR;
+        let nodes = &self.nodes;
+        let target = &mut *self.target;
+        std::thread::scope(|scope| {
+            let (recycle, available) = mpsc::sync_channel(2);
+            let (filled, ready) = mpsc::sync_channel(2);
+            for _ in 0..2 {
+                // The receiver is still owned by this scope.
+                recycle.send(vec![0; WRITE_BUFFER_SIZE]).unwrap();
+            }
+
+            let reader =
+                std::thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
+                    for node in nodes.iter().filter(|node| !node.is_dir && node.size > 0) {
+                        let cluster = u64::from(node.first_cluster.unwrap());
+                        let mut offset = data_offset + (cluster - 2) * cluster_bytes;
+                        let mut remaining = node.size;
+                        node.with_reader(iso, |source| {
+                            while remaining > 0 {
+                                let Ok(mut buffer) = available.recv() else {
+                                    break;
+                                };
+                                let len = remaining.min(WRITE_BUFFER_SIZE as u64) as usize;
+                                let aligned_len = len.next_multiple_of(SECTOR as usize);
+                                let started = Instant::now();
+                                source.read_exact(&mut buffer[..len])?;
+                                let read_time = started.elapsed();
+                                buffer[len..aligned_len].fill(0);
+                                let block = WriteBlock {
+                                    buffer,
+                                    offset,
+                                    len,
+                                    aligned_len,
+                                    read_time,
+                                };
+                                if filled.send(block).is_err() {
+                                    break;
+                                }
+                                remaining -= len as u64;
+                                offset += aligned_len as u64;
+                            }
+                            Ok(())
+                        })?;
+                        if remaining > 0 {
+                            break; // The writer stopped and closed the channels.
+                        }
+                    }
+                    Ok(())
+                })?;
+
+            let written = (|| -> Result<()> {
+                let mut done = 0;
+                let mut next_offset = None;
+                for block in &ready {
+                    timings.source_read += block.read_time;
+                    if next_offset != Some(block.offset) {
+                        target.seek(SeekFrom::Start(block.offset))?;
+                    }
+                    let started = Instant::now();
+                    target.write_all(&block.buffer[..block.aligned_len])?;
+                    timings.target_write += started.elapsed();
+                    next_offset = Some(block.offset + block.aligned_len as u64);
+                    done += block.len as u64;
+                    on_progress(false, done, total)?;
+                    // The reader can exit after submitting the final block.
+                    let _ = recycle.send(block.buffer);
+                }
+                Ok(())
+            })();
+            // Unblock the reader on cancellation or a failed target write before joining.
+            drop(ready);
+            drop(recycle);
+            let read = reader
+                .join()
+                .map_err(|_| io::Error::other("ISO reader thread panicked"));
+            written?;
+            read?
+        })
+    }
+
+    fn verify_files(
+        &mut self,
+        iso: &mut File,
+        total: u64,
+        on_progress: &mut impl FnMut(bool, u64, u64) -> Result<()>,
+    ) -> Result<()> {
+        let mut expected = vec![0; 1024 * 1024];
+        let mut actual = vec![0; expected.len()];
         let mut done = 0;
-        on_progress(verify, done, total)?;
-        for node in &self.nodes {
-            let Some(first) = node.first_cluster.filter(|_| !node.is_dir) else {
-                continue;
-            };
-            let entry = node.image_entry.as_ref().unwrap();
-            let mut file;
-            let mut contents;
-            let source: &mut dyn Read = if let Some(path) = &node.source {
-                file = std::fs::File::open(path)?;
-                &mut file
-            } else {
-                contents = entry.reader(iso);
-                &mut contents
-            };
+        on_progress(true, done, total)?;
+        for node in self
+            .nodes
+            .iter()
+            .filter(|node| !node.is_dir && node.size > 0)
+        {
+            let first = node.first_cluster.unwrap();
             self.target
                 .seek(SeekFrom::Start(self.cluster_offset(first)))?;
-            let mut remaining = node.size;
-            while remaining > 0 {
-                let want = remaining.min(buffer.len() as u64) as usize;
-                let aligned = want.next_multiple_of(SECTOR as usize);
-                let read_started = (!verify).then(Instant::now);
-                source.read_exact(&mut buffer[..want])?;
-                if let Some(started) = read_started {
-                    timings.source_read += started.elapsed();
-                }
-                if verify {
+            node.with_reader(iso, |source| {
+                let mut remaining = node.size;
+                while remaining > 0 {
+                    let len = remaining.min(expected.len() as u64) as usize;
+                    let aligned = len.next_multiple_of(SECTOR as usize);
+                    source.read_exact(&mut expected[..len])?;
                     self.target.read_exact(&mut actual[..aligned])?;
-                    if actual[..want] != buffer[..want] {
+                    if actual[..len] != expected[..len] {
                         return Err(FortunaError::InvalidImage(format!(
                             "данные файла {} на диске отличаются от образа",
                             node.name
                         )));
                     }
-                } else {
-                    buffer[want..aligned].fill(0);
-                    let write_started = Instant::now();
-                    self.target.write_all(&buffer[..aligned])?;
-                    timings.target_write += write_started.elapsed();
+                    remaining -= len as u64;
+                    done += len as u64;
+                    on_progress(true, done, total)?;
                 }
-                remaining -= want as u64;
-                done += want as u64;
-                on_progress(verify, done, total)?;
-            }
+                Ok(())
+            })?;
         }
         Ok(())
     }

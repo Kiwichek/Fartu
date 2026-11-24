@@ -235,6 +235,75 @@ mod tests {
     }
 
     #[test]
+    fn copies_multiple_iso_buffers_and_an_unaligned_tail() {
+        const BLOCK: usize = 4 * 1024 * 1024;
+        const SOURCE_OFFSET: usize = 21 * 2048;
+        let payload = |index: usize| (index % 251) as u8;
+        let size = 2 * BLOCK + 333;
+        let mut image = synthetic_iso();
+        image.truncate(SOURCE_OFFSET);
+        image[20 * 2048 + 10..20 * 2048 + 14].copy_from_slice(&(size as u32).to_le_bytes());
+        image.extend((0..size).map(payload));
+        let iso = tempfile::NamedTempFile::new().unwrap();
+        iso.as_file().write_all(&image).unwrap();
+        let iso = iso.into_temp_path();
+        let target = tempfile::NamedTempFile::new().unwrap();
+        let capacity = 64 * 1024 * 1024;
+        target.as_file().set_len(capacity).unwrap();
+        let mut written = Vec::new();
+
+        let report = write_iso(
+            &iso,
+            target.path(),
+            capacity,
+            &WriteOptions::default(),
+            |event| {
+                if let WriteEvent::Progress(Progress {
+                    stage: WriteStage::Writing,
+                    written: bytes,
+                    ..
+                }) = event
+                    && bytes > 0
+                {
+                    written.push(bytes);
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
+        assert_eq!(written, [BLOCK as u64, 2 * BLOCK as u64, size as u64]);
+        assert_eq!(report.bytes, size as u64);
+        assert!(report.verified);
+
+        let mut file = target.reopen().unwrap();
+        let boot = read_sector(&mut file, 2048);
+        let reserved = u16::from_le_bytes(boot[14..16].try_into().unwrap()) as u64;
+        let fats = u64::from(boot[16]);
+        let fat_size = u32::from_le_bytes(boot[36..40].try_into().unwrap()) as u64;
+        let data = 2048 + reserved + fats * fat_size;
+        let file_cluster = data + u64::from(boot[13]);
+        let last_sector = read_sector(&mut file, file_cluster + (2 * BLOCK / 512) as u64);
+        assert_eq!(last_sector[..333], image[SOURCE_OFFSET + 2 * BLOCK..]);
+        assert!(last_sector[333..].iter().all(|&byte| byte == 0));
+
+        let cancelled = write_iso(
+            &iso,
+            target.path(),
+            capacity,
+            &WriteOptions::default(),
+            |event| match event {
+                WriteEvent::Progress(Progress {
+                    stage: WriteStage::Writing,
+                    written,
+                    ..
+                }) if written == BLOCK as u64 => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            },
+        );
+        assert!(matches!(cancelled, Err(FortunaError::Cancelled)));
+    }
+
+    #[test]
     fn writes_gpt_header_with_valid_crc() {
         let iso = tempfile::NamedTempFile::new().unwrap();
         iso.as_file().write_all(&synthetic_iso()).unwrap();
