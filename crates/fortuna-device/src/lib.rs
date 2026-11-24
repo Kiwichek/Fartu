@@ -30,7 +30,9 @@ mod windows {
     use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
@@ -43,9 +45,17 @@ mod windows {
         let mut devices = Vec::new();
         for index in 0..32 {
             let path = format!(r"\\.\PhysicalDrive{index}");
-            let Some(handle) = open(&path) else { continue };
+            // Полный доступ нужен только для запроса размера; без прав
+            // всё равно показываем диск, размер останется нулевым.
+            let full_access = open(&path, GENERIC_READ);
+            let handle = full_access.or_else(|| open(&path, 0));
+            let Some(handle) = handle else { continue };
             let descriptor = query_descriptor(handle);
-            let size = query_length(handle);
+            let size = if full_access.is_some() {
+                query_length(handle)
+            } else {
+                0
+            };
             unsafe { CloseHandle(handle) };
 
             let Some((removable, bus_id, vendor, product)) = descriptor else {
@@ -75,7 +85,7 @@ mod windows {
         Ok(devices)
     }
 
-    fn open(path: &str) -> Option<HANDLE> {
+    fn open(path: &str, desired_access: u32) -> Option<HANDLE> {
         let wide: Vec<u16> = OsStr::new(path)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -83,7 +93,7 @@ mod windows {
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                0,
+                desired_access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 ptr::null(),
                 OPEN_EXISTING,
@@ -96,7 +106,9 @@ mod windows {
 
     /// STORAGE_DEVICE_DESCRIPTOR: RemovableMedia — смещение 10, BusType — 28.
     fn query_descriptor(handle: HANDLE) -> Option<(bool, u32, String, String)> {
-        let query = [0u8; 8]; // STORAGE_PROPERTY_QUERY: PropertyId=0, QueryType=0
+        // sizeof(STORAGE_PROPERTY_QUERY) == 12: PropertyId, QueryType и
+        // AdditionalParameters[1] с выравниванием до 4 байт.
+        let query = [0u8; 12];
         let mut buffer = [0u8; 1024];
         let mut returned = 0u32;
         let ok = unsafe {
@@ -104,7 +116,7 @@ mod windows {
                 handle,
                 IOCTL_STORAGE_QUERY_PROPERTY,
                 query.as_ptr() as *const c_void,
-                query.len() as u32,
+                query.len() as u32, // 12
                 buffer.as_mut_ptr() as *mut c_void,
                 buffer.len() as u32,
                 &mut returned,
