@@ -1,6 +1,6 @@
-<img src="apps/fortuna-gui/assets/fortuna.png" alt="Fortuna" width="160">
+<p align="center"><img src="apps/fortuna-gui/assets/fortuna.png" alt="Fortuna" width="160"></p>
 
-# Fortuna
+<h1 align="center">Fortuna</h1>
 
 Утилита на Rust для записи образов на USB-накопители и диски в Windows и Linux. Доступны GUI и CLI.
 
