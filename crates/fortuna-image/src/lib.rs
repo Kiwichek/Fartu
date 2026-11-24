@@ -1,5 +1,6 @@
-//! Распознавание образов: ISO9660 (PVD, El Torito, дерево каталогов).
-//! Поддержка UDF для больших Windows-образов планируется в этапе 2.
+//! Чтение образов ISO9660 и UDF, поиск установочных и загрузочных файлов.
+
+mod udf;
 
 use fortuna_core::{FortunaError, ImageInfo, ImageKind, Result};
 use std::fs::File;
@@ -12,9 +13,39 @@ const SECTOR: usize = 2048;
 #[derive(Debug, Clone)]
 pub struct IsoEntry {
     pub path: String,
-    pub extent: u64,
+    pub ranges: Vec<std::ops::Range<u64>>,
     pub size: u64,
     pub is_dir: bool,
+}
+
+impl IsoEntry {
+    pub fn reader<'a>(&'a self, image: &'a mut File) -> impl Read + 'a {
+        struct Contents<'a> {
+            image: &'a mut File,
+            ranges: std::slice::Iter<'a, std::ops::Range<u64>>,
+            remaining: u64,
+        }
+        impl Read for Contents<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                while self.remaining == 0 {
+                    let Some(range) = self.ranges.next() else {
+                        return Ok(0);
+                    };
+                    self.image.seek(SeekFrom::Start(range.start))?;
+                    self.remaining = range.end - range.start;
+                }
+                let want = self.remaining.min(buffer.len() as u64) as usize;
+                self.image.read_exact(&mut buffer[..want])?;
+                self.remaining -= want as u64;
+                Ok(want)
+            }
+        }
+        Contents {
+            image,
+            ranges: self.ranges.iter(),
+            remaining: 0,
+        }
+    }
 }
 
 /// Определить тип образа и собрать информацию для интерфейса.
@@ -23,49 +54,35 @@ pub fn inspect(path: &Path) -> Result<ImageInfo> {
     let size = file.metadata()?.len();
     let mut notes = Vec::new();
 
-    let mut descriptor = [0u8; SECTOR];
-    file.seek(SeekFrom::Start(16 * SECTOR as u64))?;
-    let read = file.read(&mut descriptor)?;
-    if read < SECTOR || &descriptor[1..6] != b"CD001" {
-        notes.push("ISO-дескриптор не найден: образ трактуется как RAW".to_string());
-        return Ok(ImageInfo {
-            path: path.to_path_buf(),
+    let descriptor = primary_descriptor(&mut file)?;
+    let udf_image = udf::read(&mut file)?;
+    if descriptor.is_none() && udf_image.is_none() {
+        return Ok(raw_image(
+            path,
             size,
-            kind: ImageKind::RawImage,
-            label: None,
-            wim_size: None,
-            bios_boot: false,
-            uefi_boot: false,
-            notes,
-        });
+            "Файловая система ISO9660 или UDF не обнаружена".into(),
+        ));
     }
 
-    let label = clean_identifier(&descriptor[40..72]);
-    let sector_size = u16::from_be_bytes([descriptor[128], descriptor[129]]) as usize;
-    let sector_size = if sector_size == 0 { SECTOR } else { sector_size };
-
-    let root = &descriptor[156..190];
-    let root_extent = u32::from_le_bytes(root[2..6].try_into().unwrap()) as u64;
-    let root_size = u32::from_le_bytes(root[10..14].try_into().unwrap()) as u64;
-
-    let mut entries = Vec::new();
-    walk(
-        &mut file,
-        root_extent,
-        root_size,
-        sector_size,
-        "",
-        &mut entries,
-        0,
-    )?;
+    let (label, entries) = if let Some(udf) = udf_image {
+        (udf.label, udf.entries)
+    } else {
+        let descriptor = descriptor.unwrap();
+        (
+            clean_identifier(&descriptor[40..72]),
+            iso_entries(&mut file, &descriptor)?,
+        )
+    };
 
     let wim = entries
         .iter()
-        .find(|entry| entry.path.eq_ignore_ascii_case("sources/install.wim"));
+        .find(|entry| !entry.is_dir && entry.path.eq_ignore_ascii_case("sources/install.wim"));
     let wim_size = wim.map(|entry| entry.size);
-    let uefi_boot = entries
-        .iter()
-        .any(|entry| entry.path.to_ascii_lowercase().ends_with(".efi"));
+    let uefi_boot = entries.iter().any(|entry| {
+        !entry.is_dir
+            && entry.path.to_ascii_lowercase().starts_with("efi/boot/boot")
+            && entry.path.to_ascii_lowercase().ends_with(".efi")
+    });
     let bios_boot = has_el_torito(&mut file)?;
     let looks_linux = entries.iter().any(|entry| {
         let lower = entry.path.to_ascii_lowercase();
@@ -75,7 +92,13 @@ pub fn inspect(path: &Path) -> Result<ImageInfo> {
             || lower.contains("syslinux/")
     });
 
-    let kind = if wim.is_some() {
+    let kind = if wim.is_some()
+        || entries.iter().any(|entry| {
+            !entry.is_dir
+                && ["sources/install.esd", "sources/boot.wim"]
+                    .iter()
+                    .any(|name| entry.path.eq_ignore_ascii_case(name))
+        }) {
         ImageKind::WindowsIso
     } else if uefi_boot || looks_linux {
         ImageKind::LinuxIso
@@ -83,10 +106,8 @@ pub fn inspect(path: &Path) -> Result<ImageInfo> {
         ImageKind::Unknown
     };
 
-    if wim_size.is_some_and(|bytes| bytes > 4 * 1024 * 1024 * 1024) {
-        notes.push(
-            "install.wim больше 4 ГБ: для FAT32 потребуется разбиение на .swm".to_string(),
-        );
+    if wim_size.is_some_and(|bytes| bytes > u32::MAX as u64) {
+        notes.push("install.wim больше 4 ГБ: для FAT32 потребуется разбиение на .swm".to_string());
     }
     if !bios_boot {
         notes.push("BIOS-загрузка (El Torito) не обнаружена".to_string());
@@ -107,25 +128,72 @@ pub fn inspect(path: &Path) -> Result<ImageInfo> {
     })
 }
 
+/// Получить сведения об образе для побайтовой записи даже при ошибке чтения ФС.
+pub fn inspect_for_dd(path: &Path) -> Result<ImageInfo> {
+    match inspect(path) {
+        Ok(info) => Ok(info),
+        Err(error) => Ok(raw_image(path, path.metadata()?.len(), error.to_string())),
+    }
+}
+
+fn raw_image(path: &Path, size: u64, note: String) -> ImageInfo {
+    ImageInfo {
+        path: path.to_path_buf(),
+        size,
+        kind: ImageKind::RawImage,
+        label: None,
+        wim_size: None,
+        bios_boot: false,
+        uefi_boot: false,
+        notes: vec![note],
+    }
+}
+
 /// Все записи каталогов ISO — используются при копировании на флешку.
 pub fn list_entries(path: &Path) -> Result<Vec<IsoEntry>> {
-    let mut file = File::open(path)?;
-    let mut descriptor = [0u8; SECTOR];
+    read_entries(&mut File::open(path)?)
+}
+
+pub fn read_entries(file: &mut File) -> Result<Vec<IsoEntry>> {
+    if let Some(udf) = udf::read(file)? {
+        return Ok(udf.entries);
+    }
+    let descriptor = primary_descriptor(file)?.ok_or_else(|| {
+        FortunaError::InvalidImage("не найден основной дескриптор ISO9660".into())
+    })?;
+    iso_entries(file, &descriptor)
+}
+
+fn primary_descriptor(file: &mut File) -> Result<Option<[u8; SECTOR]>> {
     file.seek(SeekFrom::Start(16 * SECTOR as u64))?;
-    if file.read(&mut descriptor)? < SECTOR || &descriptor[1..6] != b"CD001" {
+    let mut descriptor = [0; SECTOR];
+    for _ in 0..64 {
+        if read_full(file, &mut descriptor)? != SECTOR || &descriptor[1..6] != b"CD001" {
+            return Ok(None);
+        }
+        match descriptor[0] {
+            1 => return Ok(Some(descriptor)),
+            255 => break,
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+fn iso_entries(file: &mut File, descriptor: &[u8; SECTOR]) -> Result<Vec<IsoEntry>> {
+    let sector_size = u16::from_le_bytes([descriptor[128], descriptor[129]]) as usize;
+    if sector_size != SECTOR {
         return Err(FortunaError::InvalidImage(
-            "не ISO9660-образ: список записей недоступен".to_string(),
+            "ISO9660: поддерживаются блоки размером 2048 байт".into(),
         ));
     }
-    let sector_size = u16::from_be_bytes([descriptor[128], descriptor[129]]) as usize;
-    let sector_size = if sector_size == 0 { SECTOR } else { sector_size };
     let root = &descriptor[156..190];
     let root_extent = u32::from_le_bytes(root[2..6].try_into().unwrap()) as u64;
     let root_size = u32::from_le_bytes(root[10..14].try_into().unwrap()) as u64;
 
     let mut entries = Vec::new();
     walk(
-        &mut file,
+        file,
         root_extent,
         root_size,
         sector_size,
@@ -146,34 +214,50 @@ fn walk(
     out: &mut Vec<IsoEntry>,
     depth: usize,
 ) -> Result<()> {
-    if depth > 8 || out.len() > 20_000 || size == 0 {
-        return Ok(());
+    if depth > 16 || size == 0 || size > 16 * 1024 * 1024 {
+        return Err(FortunaError::InvalidImage(
+            "ISO9660: неверный размер или глубина каталога".into(),
+        ));
     }
-    let mut data = vec![0u8; size.min(64 * 1024 * 1024) as usize];
+    let mut data = vec![0; size as usize];
     file.seek(SeekFrom::Start(extent * sector_size as u64))?;
-    let read = read_full(file, &mut data)?;
-    data.truncate(read);
+    file.read_exact(&mut data)?;
+    let mut pending: Option<IsoEntry> = None;
 
     let mut position = 0usize;
-    while position + 34 <= data.len() {
+    while position < data.len() {
         let length = data[position] as usize;
         if length == 0 {
             position = (position / sector_size + 1) * sector_size;
             continue;
         }
-        if position + length > data.len() {
-            break;
+        if length < 34
+            || position + length > data.len()
+            || position % sector_size + length > sector_size
+        {
+            return Err(FortunaError::InvalidImage(
+                "ISO9660: повреждённая запись каталога".into(),
+            ));
         }
         let record = &data[position..position + length];
         let id_len = record[32] as usize;
-        if 33 + id_len > record.len() {
-            break;
+        if id_len == 0 || 33 + id_len > record.len() {
+            return Err(FortunaError::InvalidImage(
+                "ISO9660: неверное имя записи".into(),
+            ));
         }
-        let raw_name = String::from_utf8_lossy(&record[33..33 + id_len]);
-        let name = clean_identifier(raw_name.as_bytes());
-        if name.is_empty() || name.as_bytes()[0] == 1 {
-            position += length;
+        let identifier = &record[33..33 + id_len];
+        position += length;
+        if identifier == [0] || identifier == [1] {
             continue;
+        }
+        let name = clean_identifier(identifier)
+            .trim_end_matches('.')
+            .to_string();
+        if name.is_empty() || name.contains('/') || record[26] != 0 || record[27] != 0 {
+            return Err(FortunaError::InvalidImage(
+                "ISO9660: неподдерживаемая запись каталога".into(),
+            ));
         }
         let path = if prefix.is_empty() {
             name.clone()
@@ -184,24 +268,46 @@ fn walk(
         let child_extent = u32::from_le_bytes(record[2..6].try_into().unwrap()) as u64;
         let child_size = u32::from_le_bytes(record[10..14].try_into().unwrap()) as u64;
 
-        out.push(IsoEntry {
+        if out.len() >= 20_000 {
+            return Err(FortunaError::InvalidImage(
+                "ISO9660: слишком много записей".into(),
+            ));
+        }
+        let block = child_extent + u64::from(record[1]);
+        let start = block * sector_size as u64;
+        let is_multi = record[25] & 0x80 != 0;
+        let entry = pending.get_or_insert_with(|| IsoEntry {
             path: path.clone(),
-            extent: child_extent,
-            size: child_size,
+            ranges: Vec::new(),
+            size: 0,
             is_dir,
         });
-        if is_dir {
-            walk(
-                file,
-                child_extent,
-                child_size,
-                sector_size,
-                &path,
-                out,
-                depth + 1,
-            )?;
+        if entry.path != path || (is_dir && (is_multi || !entry.ranges.is_empty())) {
+            return Err(FortunaError::InvalidImage(
+                "ISO9660: повреждённый многоэкстентный файл".into(),
+            ));
         }
-        position += length;
+        if !is_dir {
+            if entry.ranges.len() >= 4096 {
+                return Err(FortunaError::InvalidImage(
+                    "ISO9660: слишком много экстентов файла".into(),
+                ));
+            }
+            entry.ranges.push(start..start + child_size);
+        }
+        entry.size += child_size;
+        if is_multi {
+            continue;
+        }
+        out.push(pending.take().unwrap());
+        if is_dir {
+            walk(file, block, child_size, sector_size, &path, out, depth + 1)?;
+        }
+    }
+    if pending.is_some() {
+        return Err(FortunaError::InvalidImage(
+            "ISO9660: отсутствует последний экстент файла".into(),
+        ));
     }
     Ok(())
 }
@@ -226,25 +332,65 @@ fn clean_identifier(bytes: &[u8]) -> String {
         .to_string()
 }
 
-/// Наличие El Torito в загрузочном дескрипторе (сектор 17).
+/// Проверить, есть ли загрузочная запись BIOS в стандартном каталоге El Torito.
 fn has_el_torito(file: &mut File) -> Result<bool> {
-    let mut boot_record = [0u8; SECTOR];
-    file.seek(SeekFrom::Start(17 * SECTOR as u64))?;
-    if file.read(&mut boot_record)? < SECTOR {
-        return Ok(false);
+    file.seek(SeekFrom::Start(16 * SECTOR as u64))?;
+    let mut descriptor = [0; SECTOR];
+    for _ in 0..64 {
+        if read_full(file, &mut descriptor)? != SECTOR
+            || &descriptor[1..6] != b"CD001"
+            || descriptor[0] == 255
+        {
+            break;
+        }
+        if descriptor[0] != 0 || &descriptor[7..30] != b"EL TORITO SPECIFICATION" {
+            continue;
+        }
+        let catalog_lba = u32::from_le_bytes(descriptor[71..75].try_into().unwrap()) as u64;
+        let mut catalog = [0; SECTOR];
+        file.seek(SeekFrom::Start(catalog_lba * SECTOR as u64))?;
+        if read_full(file, &mut catalog)? != SECTOR {
+            return Ok(false);
+        }
+        let checksum = catalog[..32]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .fold(0u16, |sum, word| {
+                sum.wrapping_add(u16::from_le_bytes([word[0], word[1]]))
+            });
+        if catalog[0] != 1 || catalog[30..32] != [0x55, 0xaa] || checksum != 0 {
+            return Ok(false);
+        }
+        if catalog[1] == 0 && catalog[32] == 0x88 {
+            return Ok(true);
+        }
+        let mut position = 64;
+        while position + 32 <= catalog.len() && matches!(catalog[position], 0x90 | 0x91) {
+            let header = &catalog[position..position + 32];
+            let count = u16::from_le_bytes([header[2], header[3]]) as usize;
+            let start = position + 32;
+            let end = start + count * 32;
+            let Some(entries) = catalog.get(start..end) else {
+                break;
+            };
+            if header[1] == 0
+                && entries
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .any(|entry| entry[0] == 0x88)
+            {
+                return Ok(true);
+            }
+            if header[0] == 0x91 {
+                break;
+            }
+            position = end;
+        }
+        break;
     }
-    if boot_record[0] != 0 || &boot_record[7..30] != b"EL TORITO SPECIFICATION" {
-        return Ok(false);
-    }
-    let catalog_lba = u32::from_le_bytes(boot_record[71..75].try_into().unwrap()) as u64;
-    let mut validation = [0u8; 32];
-    file.seek(SeekFrom::Start(catalog_lba * SECTOR as u64))?;
-    if file.read_exact(&mut validation).is_err() {
-        return Err(FortunaError::InvalidImage(
-            "не удалось прочитать каталог El Torito".to_string(),
-        ));
-    }
-    Ok(validation[30] == 0x55 && validation[31] == 0xaa)
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -277,16 +423,20 @@ mod tests {
         pvd[1..6].copy_from_slice(b"CD001");
         pvd[40..48].copy_from_slice(b"WIN11X64");
         pvd[80..84].copy_from_slice(&24u32.to_le_bytes());
-        pvd[128..130].copy_from_slice(&(SECTOR as u16).to_be_bytes());
+        pvd[128..130].copy_from_slice(&(SECTOR as u16).to_le_bytes());
         let root = file_record(19, SECTOR as u32, "\x00", true);
         pvd[156..156 + root.len()].copy_from_slice(&root);
         put(16, &pvd, &mut image);
 
         let mut boot = [0u8; SECTOR];
+        boot[1..6].copy_from_slice(b"CD001");
         boot[7..30].copy_from_slice(b"EL TORITO SPECIFICATION");
         boot[71..75].copy_from_slice(&20u32.to_le_bytes());
         put(17, &boot, &mut image);
-        let mut validation = [0u8; 32];
+        let mut validation = [0u8; 64];
+        validation[0] = 1;
+        validation[28..30].copy_from_slice(&0x55aau16.to_le_bytes());
+        validation[32] = 0x88;
         validation[30] = 0x55;
         validation[31] = 0xaa;
         put(20, &validation, &mut image);

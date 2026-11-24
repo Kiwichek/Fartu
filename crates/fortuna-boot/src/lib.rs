@@ -1,6 +1,4 @@
-//! Разметка, FAT32 и загрузчики (этап 4).
-//! UEFI загружает EFI-файлы прямо из образа (они уже подписаны вендором),
-//! для BIOS используется собственный MBR-код из bootasm/mbr.asm.
+//! Разметка MBR/GPT и перенос файлов образа на FAT32.
 
 mod fat32;
 mod tables;
@@ -8,20 +6,14 @@ mod wim;
 
 use fat32::Fat32Writer;
 use fortuna_core::{
-    format_size, write_report, FortunaError, PartitionScheme, Progress, Result, WriteEvent,
-    WriteOptions, WriteReport, WriteStage,
+    FortunaError, PartitionScheme, Progress, Result, TargetFs, WriteEvent, WriteOptions,
+    WriteReport, WriteStage, write_report,
 };
-use std::fs::{File, OpenOptions};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::Instant;
 
-pub use wim::{plan_wim_split, WimPart};
-
-fn send(
-    callback: &mut impl FnMut(WriteEvent) -> ControlFlow<()>,
-    event: WriteEvent,
-) -> Result<()> {
+fn send(callback: &mut impl FnMut(WriteEvent) -> ControlFlow<()>, event: WriteEvent) -> Result<()> {
     if callback(event).is_break() {
         Err(FortunaError::Cancelled)
     } else {
@@ -37,103 +29,91 @@ pub fn write_iso(
     options: &WriteOptions,
     mut on_event: impl FnMut(WriteEvent) -> ControlFlow<()>,
 ) -> Result<WriteReport> {
-    let started = Instant::now();
+    if options.fs != TargetFs::Fat32 {
+        return Err(FortunaError::NotImplemented(
+            "ISO поддерживает только FAT32",
+        ));
+    }
     if target_size == 0 {
         return Err(FortunaError::PermissionDenied);
     }
+    let started = Instant::now();
     let total_sectors = target_size / tables::SECTOR;
-    if total_sectors < 4096 {
-        return Err(FortunaError::InvalidImage(format!(
-            "устройство слишком мало: {}",
-            format_size(target_size)
-        )));
+    let (partition_lba, partition_sectors) = tables::layout(options.scheme, total_sectors)?;
+    let mut iso = fortuna_core::open_image(source_iso)?;
+    let entries = fortuna_image::read_entries(&mut iso)?;
+    let image_size = iso.metadata()?.len();
+    let mut device = fortuna_core::open_write_target(target, &iso, Some(target_size))?;
+    let mut fat = Fat32Writer::new(&mut device, partition_lba, partition_sectors, "FORTUNA")?;
+    let mut split = None;
+    for entry in entries {
+        if !entry.is_dir
+            && entry.size > 0
+            && entry.ranges.iter().any(|range| range.end > image_size)
+        {
+            return Err(FortunaError::InvalidImage(format!(
+                "файл выходит за пределы образа: {}",
+                entry.path
+            )));
+        }
+        if !entry.is_dir
+            && entry.size > u32::MAX as u64
+            && options.wim_split
+            && entry.path.eq_ignore_ascii_case("sources/install.wim")
+        {
+            let output = wim::split(&mut entry.reader(&mut iso), entry.size, &mut on_event)?;
+            for (name, path, size) in &output.parts {
+                fat.add_entry(
+                    fortuna_image::IsoEntry {
+                        path: name.clone(),
+                        size: *size,
+                        is_dir: false,
+                        ranges: vec![],
+                    },
+                    Some(path.clone()),
+                )?;
+            }
+            split = Some(output);
+        } else {
+            fat.add_entry(entry, None)?;
+        }
     }
+    fat.allocate()?;
 
-    let mut iso = File::open(source_iso)?;
-    let mut device = OpenOptions::new().read(true).write(true).open(target)?;
-
-    let (partition_lba, partition_sectors) = match options.scheme {
+    let hash = fortuna_core::hash_file(&mut iso, options.hash, &mut on_event)?;
+    let mut progress = |verify, written, total| {
+        send(
+            &mut on_event,
+            WriteEvent::Progress(Progress {
+                stage: if verify {
+                    WriteStage::Verifying
+                } else {
+                    WriteStage::Writing
+                },
+                written,
+                total,
+                bytes_per_sec: written as f64 / started.elapsed().as_secs_f64().max(1e-6),
+            }),
+        )
+    };
+    progress(false, 0, 0)?;
+    let bytes = fat.finish(&mut iso, options.verify, &mut progress)?;
+    drop(fat);
+    match options.scheme {
         PartitionScheme::Mbr => tables::write_mbr(&mut device, total_sectors)?,
         PartitionScheme::Gpt => tables::write_gpt(&mut device, total_sectors)?,
     };
-    send(
-        &mut on_event,
-        WriteEvent::Message(format!(
-            "Разметка {} готова, раздел начинается с сектора {partition_lba}",
-            options.scheme
-        )),
-    )?;
-
-    let mut fat = Fat32Writer::new(
-        &mut device,
-        partition_lba,
-        partition_sectors,
-        "FORTUNA",
-    )?;
-
-    let entries = fortuna_image::list_entries(source_iso)?;
-    let mut files_total = 0u64;
-    for entry in &entries {
-        if !entry.is_dir {
-            files_total += entry.size;
-        }
-    }
-    send(
-        &mut on_event,
-        WriteEvent::Message(format!(
-            "Копирование {} записей образа ({})",
-            entries.len(),
-            format_size(files_total)
-        )),
-    )?;
-
-    for entry in &entries {
-        let is_wim = entry.path.eq_ignore_ascii_case("sources/install.wim");
-        if is_wim && options.wim_split && entry.size >= 4_000_000_000 {
-            for part in wim::plan_wim_split(entry.size, wim::MAX_SWM_BYTES) {
-                fat.add_wim_part(
-                    &part.name,
-                    part.size,
-                    entry.extent,
-                    part.offset,
-                    part.part,
-                    part.total,
-                )?;
-            }
-            send(
-                &mut on_event,
-                WriteEvent::Message("install.wim разбит на .swm-части".to_string()),
-            )?;
-        } else {
-            fat.add_entry(&entry.path, entry.size, entry.extent, 0, entry.is_dir)?;
-        }
-    }
-
-    fat.finalize(&mut iso, &mut |done, total| {
-        let _ = send(
-            &mut on_event,
-            WriteEvent::Progress(Progress {
-                stage: WriteStage::Writing,
-                written: done,
-                total,
-                bytes_per_sec: done as f64 / started.elapsed().as_secs_f64().max(1e-6),
-            }),
-        );
-    })?;
-
-    send(
-        &mut on_event,
-        WriteEvent::Message("Запись ISO завершена, проверка данных не выполнялась".to_string()),
-    )?;
-
-    let report = write_report(files_total, started.elapsed(), None, false);
-    send(&mut on_event, WriteEvent::Finished(report.clone()))?;
+    device.sync_all()?;
+    drop(split);
+    let report = write_report(bytes, started.elapsed(), hash, options.verify);
+    let _ = on_event(WriteEvent::Finished(report.clone()));
     Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{File, OpenOptions};
     use std::io::{Read, Seek, SeekFrom, Write};
 
     fn synthetic_iso() -> Vec<u8> {
@@ -143,7 +123,7 @@ mod tests {
         pvd[0] = 1;
         pvd[1..6].copy_from_slice(b"CD001");
         pvd[80..84].copy_from_slice(&32u32.to_le_bytes());
-        pvd[128..130].copy_from_slice(&(sector as u16).to_be_bytes());
+        pvd[128..130].copy_from_slice(&(sector as u16).to_le_bytes());
         let mut root = [0u8; 34];
         root[0] = 34;
         root[2..6].copy_from_slice(&20u32.to_le_bytes());
@@ -176,11 +156,16 @@ mod tests {
     fn writes_valid_fat32_filesystem() {
         let iso = tempfile::NamedTempFile::new().unwrap();
         iso.as_file().write_all(&synthetic_iso()).unwrap();
+        let iso = iso.into_temp_path();
         let target = tempfile::NamedTempFile::new().unwrap();
         target.as_file().set_len(64 * 1024 * 1024).unwrap();
-        write_iso(iso.path(), target.path(), 64 * 1024 * 1024, &WriteOptions::default(), |_| {
-            ControlFlow::Continue(())
-        })
+        write_iso(
+            &iso,
+            target.path(),
+            64 * 1024 * 1024,
+            &WriteOptions::default(),
+            |_| ControlFlow::Continue(()),
+        )
         .unwrap();
 
         let mut file = OpenOptions::new()
@@ -191,7 +176,7 @@ mod tests {
         let partition = 2048u64;
         let boot = read_sector(&mut file, partition);
         assert_eq!(&boot[3..11], b"MSWIN4.1");
-        assert_eq!(&boot[0x1c7..0x1d2], b"FORTUNA    ");
+        assert_eq!(&boot[71..82], b"FORTUNA    ");
         let spc = boot[13] as u64;
         let reserved = u16::from_le_bytes(boot[14..16].try_into().unwrap()) as u64;
         let fats = boot[16] as u64;
@@ -216,13 +201,14 @@ mod tests {
     fn writes_gpt_header_with_valid_crc() {
         let iso = tempfile::NamedTempFile::new().unwrap();
         iso.as_file().write_all(&synthetic_iso()).unwrap();
+        let iso = iso.into_temp_path();
         let target = tempfile::NamedTempFile::new().unwrap();
         target.as_file().set_len(64 * 1024 * 1024).unwrap();
         let options = WriteOptions {
             scheme: PartitionScheme::Gpt,
             ..WriteOptions::default()
         };
-        write_iso(iso.path(), target.path(), 64 * 1024 * 1024, &options, |_| {
+        write_iso(&iso, target.path(), 64 * 1024 * 1024, &options, |_| {
             ControlFlow::Continue(())
         })
         .unwrap();
@@ -240,20 +226,26 @@ mod tests {
         let mut zeroed = header.clone();
         zeroed[16..20].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(stored_crc, crc32fast::hash(&zeroed[..92]));
-        let boot = read_sector(&mut file, 34);
+        let last = (64 * 1024 * 1024 / 512) - 1;
+        let backup = read_sector(&mut file, last);
+        let table_lba = u64::from_le_bytes(backup[72..80].try_into().unwrap());
+        assert_eq!(table_lba, last - 32);
+        assert_eq!(read_sector(&mut file, 2), read_sector(&mut file, table_lba));
+        let boot = read_sector(&mut file, 2048);
         assert_eq!(&boot[3..11], b"MSWIN4.1");
     }
 
     #[test]
-    fn writes_bootable_fat32_image() {
+    fn writes_fat32_boot_sector() {
         let image = synthetic_iso();
         let iso = tempfile::NamedTempFile::new().unwrap();
         iso.as_file().write_all(&image).unwrap();
+        let iso = iso.into_temp_path();
         let target = tempfile::NamedTempFile::new().unwrap();
         target.as_file().set_len(64 * 1024 * 1024).unwrap();
 
         let options = WriteOptions::default();
-        write_iso(iso.path(), target.path(), 64 * 1024 * 1024, &options, |_| {
+        write_iso(&iso, target.path(), 64 * 1024 * 1024, &options, |_| {
             ControlFlow::Continue(())
         })
         .unwrap();
@@ -267,7 +259,137 @@ mod tests {
         let mut boot = [0u8; 512];
         file.read_exact(&mut boot).unwrap();
         assert_eq!(&boot[3..11], b"MSWIN4.1");
-        assert_eq!(&boot[0x1d2..0x1da], b"FAT32   ");
+        assert_eq!(&boot[82..90], b"FAT32   ");
         assert_eq!(&boot[510..512], &[0x55, 0xaa]);
+    }
+    #[test]
+    fn rejects_invalid_iso_before_touching_target() {
+        let iso = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let target = tempfile::NamedTempFile::new().unwrap();
+        let capacity = 64 * 1024 * 1024;
+        target.as_file().set_len(capacity).unwrap();
+        let marker = [0x6d; 512];
+        target.as_file().write_all(&marker).unwrap();
+        assert!(
+            write_iso(
+                &iso,
+                target.path(),
+                capacity,
+                &WriteOptions::default(),
+                |_| { ControlFlow::Continue(()) }
+            )
+            .is_err()
+        );
+        assert_eq!(read_sector(&mut target.reopen().unwrap(), 0), marker);
+    }
+
+    #[test]
+    fn iso_honours_cancellation_during_copy() {
+        let iso = tempfile::NamedTempFile::new().unwrap();
+        iso.as_file().write_all(&synthetic_iso()).unwrap();
+        let iso = iso.into_temp_path();
+        let target = tempfile::NamedTempFile::new().unwrap();
+        let capacity = 64 * 1024 * 1024;
+        target.as_file().set_len(capacity).unwrap();
+        let result = write_iso(
+            &iso,
+            target.path(),
+            capacity,
+            &WriteOptions::default(),
+            |event| {
+                if matches!(
+                    event,
+                    WriteEvent::Progress(Progress {
+                        stage: WriteStage::Writing,
+                        written: 1..,
+                        ..
+                    })
+                ) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        );
+        assert!(matches!(result, Err(FortunaError::Cancelled)));
+    }
+
+    #[test]
+    fn root_directory_preserves_entries_and_long_names_past_first_cluster() {
+        let target = tempfile::NamedTempFile::new().unwrap();
+        let mut file = target.reopen().unwrap();
+        let mut filesystem = Fat32Writer::new(&mut file, 2048, 131_000, "TEST").unwrap();
+        for index in 0..25 {
+            filesystem
+                .add_entry(
+                    fortuna_image::IsoEntry {
+                        path: format!("long filename {index}.txt"),
+                        size: 0,
+                        is_dir: false,
+                        ranges: Vec::new(),
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+        filesystem.allocate().unwrap();
+        let mut iso = tempfile::tempfile().unwrap();
+        filesystem
+            .finish(&mut iso, true, &mut |_, _, _| Ok(()))
+            .unwrap();
+        let boot = read_sector(&mut file, 2048);
+        let reserved = u16::from_le_bytes(boot[14..16].try_into().unwrap()) as u64;
+        let fat_lba = 2048 + reserved;
+        let fat_sectors = u32::from_le_bytes(boot[36..40].try_into().unwrap()) as u64;
+        let fat = read_sector(&mut file, fat_lba);
+        let next_root_cluster = u32::from_le_bytes(fat[8..12].try_into().unwrap());
+        assert!((3..0x0fff_fff8).contains(&next_root_cluster));
+        let root = fat_lba + 2 * fat_sectors;
+        let last = read_sector(&mut file, root + 4);
+        assert!(
+            last.as_chunks::<32>()
+                .0
+                .iter()
+                .any(|entry| &entry[..11] == b"LONGF~25TXT")
+        );
+        let first = read_sector(&mut file, root);
+        assert_eq!(&first[32 + 26..32 + 28], &[0, 0]);
+    }
+
+    #[test]
+    fn iso_detects_corruption_during_readback() {
+        let iso = tempfile::NamedTempFile::new().unwrap();
+        iso.as_file().write_all(&synthetic_iso()).unwrap();
+        let iso = iso.into_temp_path();
+        let target = tempfile::NamedTempFile::new().unwrap();
+        let mut file = target.reopen().unwrap();
+        let capacity = 64 * 1024 * 1024;
+        file.set_len(capacity).unwrap();
+        let result = write_iso(
+            &iso,
+            target.path(),
+            capacity,
+            &WriteOptions::default(),
+            |event| {
+                if matches!(
+                    event,
+                    WriteEvent::Progress(Progress {
+                        stage: WriteStage::Verifying,
+                        written: 0,
+                        ..
+                    })
+                ) {
+                    let boot = read_sector(&mut file, 2048);
+                    let reserved = u16::from_le_bytes(boot[14..16].try_into().unwrap()) as u64;
+                    let fat_sectors = u32::from_le_bytes(boot[36..40].try_into().unwrap()) as u64;
+                    let data = 2048 + reserved + 2 * fat_sectors;
+                    file.seek(SeekFrom::Start((data + 1) * 512)).unwrap();
+                    file.write_all(&[0x55; 512]).unwrap();
+                    file.sync_all().unwrap();
+                }
+                ControlFlow::Continue(())
+            },
+        );
+        assert!(matches!(result, Err(FortunaError::InvalidImage(_))));
     }
 }

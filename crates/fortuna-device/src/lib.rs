@@ -1,6 +1,17 @@
 //! Перечисление физических устройств. По умолчанию только съёмные.
 
 use fortuna_core::{DeviceInfo, Result};
+use std::{fs::File, path::Path};
+
+/// Удерживать блокировки томов Windows, пока открыта операция записи.
+pub fn lock_target(path: &Path, expected_size: u64) -> Result<Vec<File>> {
+    #[cfg(windows)]
+    if fortuna_core::is_windows_physical_disk(path) {
+        return windows::lock_target(path, expected_size);
+    }
+    let _ = (path, expected_size);
+    Ok(Vec::new())
+}
 
 /// Получить список дисков, доступных для записи.
 pub fn list_devices(include_internal: bool) -> Result<Vec<DeviceInfo>> {
@@ -26,13 +37,13 @@ fn platform_devices(_include_internal: bool) -> Result<Vec<DeviceInfo>> {
 
 #[cfg(windows)]
 mod windows {
+    mod locks;
     use fortuna_core::{DeviceInfo, Result};
-    use std::ffi::{c_void, OsStr};
+    pub use locks::lock_target;
+    use std::ffi::{OsStr, c_void};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
@@ -58,9 +69,10 @@ mod windows {
             };
             unsafe { CloseHandle(handle) };
 
-            let Some((removable, bus_id, vendor, product)) = descriptor else {
+            let Some((removable, bus_id, vendor, product, serial)) = descriptor else {
                 continue;
             };
+            let removable = removable || bus_id == 7; // USB-накопители могут сообщать fixed media.
             if !removable && !include_internal {
                 continue;
             }
@@ -80,6 +92,7 @@ mod windows {
                 size,
                 removable,
                 bus: bus_name(bus_id),
+                serial,
             });
         }
         Ok(devices)
@@ -105,7 +118,7 @@ mod windows {
     }
 
     /// STORAGE_DEVICE_DESCRIPTOR: RemovableMedia — смещение 10, BusType — 28.
-    fn query_descriptor(handle: HANDLE) -> Option<(bool, u32, String, String)> {
+    fn query_descriptor(handle: HANDLE) -> Option<(bool, u32, String, String, Option<String>)> {
         // sizeof(STORAGE_PROPERTY_QUERY) == 12: PropertyId, QueryType и
         // AdditionalParameters[1] с выравниванием до 4 байт.
         let query = [0u8; 12];
@@ -126,13 +139,25 @@ mod windows {
         if ok == 0 || (returned as usize) < 36 {
             return None;
         }
-        let vendor = string_at(&buffer, u32::from_ne_bytes(buffer[12..16].try_into().unwrap()));
-        let product = string_at(&buffer, u32::from_ne_bytes(buffer[16..20].try_into().unwrap()));
+        let valid = &buffer[..returned as usize];
+        let vendor = string_at(
+            valid,
+            u32::from_ne_bytes(buffer[12..16].try_into().unwrap()),
+        );
+        let product = string_at(
+            valid,
+            u32::from_ne_bytes(buffer[16..20].try_into().unwrap()),
+        );
+        let serial = string_at(
+            valid,
+            u32::from_ne_bytes(buffer[24..28].try_into().unwrap()),
+        );
         Some((
             buffer[10] != 0,
             u32::from_ne_bytes(buffer[28..32].try_into().unwrap()),
             vendor,
             product,
+            (!serial.is_empty()).then_some(serial),
         ))
     }
 
@@ -153,8 +178,10 @@ mod windows {
         };
         if ok == 0 {
             0
-        } else {
+        } else if returned >= 8 {
             u64::from_ne_bytes(length[0..8].try_into().unwrap())
+        } else {
+            0
         }
     }
 
@@ -163,18 +190,22 @@ mod windows {
             return String::new();
         }
         let rest = &buffer[offset as usize..];
-        let end = rest.iter().position(|byte| *byte == 0).unwrap_or(rest.len());
+        let end = rest
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(rest.len());
         String::from_utf8_lossy(&rest[..end]).trim().to_string()
     }
 
     fn bus_name(id: u32) -> String {
         match id {
             1 => "SCSI".to_string(),
-            3 => "USB".to_string(),
+            3 => "ATA".to_string(),
             4 => "IEEE 1394".to_string(),
-            7 => "ATA".to_string(),
+            7 => "USB".to_string(),
             9 => "SAS".to_string(),
-            11 => "NVMe".to_string(),
+            11 => "SATA".to_string(),
+            17 => "NVMe".to_string(),
             0 => "неизвестно".to_string(),
             other => format!("шина {other}"),
         }
@@ -194,11 +225,25 @@ mod linux {
             let entry = entry?;
             let sys_path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if sys_path.join("partition").exists() {
+            if sys_path.join("partition").exists()
+                || !sys_path.join("device").exists()
+                || fs::read_to_string(sys_path.join("ro")).is_ok_and(|value| value.trim() == "1")
+            {
                 continue;
             }
-            let removable = fs::read_to_string(sys_path.join("removable"))
-                .is_ok_and(|text| text.trim() == "1");
+            let usb = fs::canonicalize(&sys_path).is_ok_and(|path| {
+                path.components().any(|part| {
+                    part.as_os_str()
+                        .to_str()
+                        .and_then(|name| name.strip_prefix("usb"))
+                        .is_some_and(|bus| {
+                            !bus.is_empty() && bus.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                })
+            });
+            let removable = usb
+                || fs::read_to_string(sys_path.join("removable"))
+                    .is_ok_and(|text| text.trim() == "1");
             if !removable && !include_internal {
                 continue;
             }
@@ -218,7 +263,18 @@ mod linux {
                 },
                 size,
                 removable,
-                bus: if removable { "USB" } else { "внутренний" }.to_string(),
+                bus: if usb {
+                    "USB"
+                } else if removable {
+                    "съёмный"
+                } else {
+                    "внутренний"
+                }
+                .to_string(),
+                serial: fs::read_to_string(sys_path.join("device/serial"))
+                    .ok()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty()),
             });
         }
         Ok(devices)

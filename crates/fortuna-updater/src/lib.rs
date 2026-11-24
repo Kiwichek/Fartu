@@ -1,5 +1,4 @@
 //! Проверка обновлений через GitHub Releases.
-//! TODO (этап 5): проверять SHA-256 ассета перед установкой.
 
 use fortuna_core::{FortunaError, Result};
 use serde_json::Value;
@@ -65,23 +64,22 @@ pub fn check(repository: &str, current: &str) -> Result<Option<Release>> {
 }
 
 fn is_newer(latest: &str, current: &str) -> bool {
-    let parse = |version: &str| -> Vec<u64> {
-        version
-            .split('.')
-            .map(|part| part.chars().take_while(char::is_ascii_digit).collect::<String>())
-            .map(|part| part.parse::<u64>().unwrap_or(0))
-            .collect()
-    };
-    let latest = parse(latest);
-    let current = parse(current);
-    for index in 0..latest.len().max(current.len()) {
-        let a = *latest.get(index).unwrap_or(&0);
-        let b = *current.get(index).unwrap_or(&0);
-        if a != b {
-            return a > b;
+    let parse = |version: &str| {
+        let version = version.strip_prefix('v').unwrap_or(version);
+        if let Some((major, minor)) = version.split_once('.')
+            && !major.is_empty()
+            && !minor.is_empty()
+            && major
+                .bytes()
+                .chain(minor.bytes())
+                .all(|byte| byte.is_ascii_digit())
+        {
+            return semver::Version::parse(&format!("{version}.0"));
         }
-    }
-    false
+        semver::Version::parse(version)
+    };
+    matches!((parse(latest), parse(current)), (Ok(latest), Ok(current))
+        if latest.cmp_precedence(&current).is_gt())
 }
 
 #[cfg(test)]
@@ -94,5 +92,8 @@ mod tests {
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("v0.1.0", "0.2.0"));
         assert!(is_newer("1.0", "0.9.9"));
+        assert!(!is_newer("1.0.0-beta", "1.0.0"));
+        assert!(!is_newer("1.0.0+new", "1.0.0+old"));
+        assert!(!is_newer("2026.dev", "1.0.0"));
     }
 }

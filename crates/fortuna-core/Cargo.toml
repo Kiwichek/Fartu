@@ -13,3 +13,8 @@ thiserror.workspace = true
 tracing.workspace = true
 sha2.workspace = true
 md-5.workspace = true
+same-file = "1"
+tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

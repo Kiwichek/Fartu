@@ -1,4 +1,4 @@
-//! Логирование в файл с ежедневной ротацией и вывод в консоль по env-фильтру.
+//! Логирование в файл с ежедневной ротацией.
 
 use std::path::{Path, PathBuf};
 use tracing_subscriber::layer::SubscriberExt;
@@ -14,10 +14,11 @@ pub fn default_log_dir() -> PathBuf {
 
 /// Инициализировать подписчика. Повторный вызов безопасен.
 pub fn init(log_dir: &Path) -> std::io::Result<()> {
-    let appender = tracing_appender::rolling::daily(log_dir, "fortuna.log");
-    let (writer, guard) = tracing_appender::non_blocking(appender);
-    // Guard должен жить до конца процесса, поэтому намеренно удерживаем его.
-    std::mem::forget(guard);
+    let writer = tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("fortuna.log")
+        .build(log_dir)
+        .map_err(std::io::Error::other)?;
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));

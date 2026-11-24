@@ -1,14 +1,13 @@
 use eframe::egui;
 use flume::{Receiver, Sender};
 use fortuna_core::{
-    format_size, save_settings, AppSettings,
-    DeviceInfo, HashAlgorithm, ImageInfo, PartitionScheme, Progress, TargetFs, WriteEvent,
-    WriteMode, WriteOptions, WriteReport,
+    AppSettings, DeviceInfo, HashAlgorithm, ImageInfo, PartitionScheme, Progress, TargetFs,
+    WriteEvent, WriteMode, WriteOptions, WriteReport, format_size, save_settings,
 };
-use fortuna_i18n::{tr, Language};
+use fortuna_i18n::{Language, tr};
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppState {
@@ -32,24 +31,24 @@ pub struct FortunaApp {
     rx: Receiver<WriteEvent>,
     elevated: bool,
     update_status: String,
+    update_rx: Option<Receiver<fortuna_core::Result<Option<fortuna_updater::Release>>>>,
+    confirm_device: Option<DeviceInfo>,
 }
 
 impl FortunaApp {
-    pub fn new(settings: AppSettings) -> Self {
+    pub fn new(settings: AppSettings, context: egui::Context) -> Self {
         let language = Language::from_code(&settings.language);
         let devices = fortuna_device::list_devices(settings.show_internal).unwrap_or_default();
-        let selected_device = settings
-            .last_device_id
-            .clone()
-            .filter(|id| devices.iter().any(|device| &device.id == id))
-            .or_else(|| devices.first().map(|device| device.id.clone()));
+        let selected_device = None;
         let image = settings
             .last_image
             .as_deref()
-            .and_then(|path| fortuna_image::inspect(path).ok());
+            .and_then(|path| fortuna_image::inspect_for_dd(path).ok());
         let (tx, rx) = flume::unbounded();
 
-        Self {
+        let mut app = Self {
+            update_rx: None,
+            confirm_device: None,
             settings,
             language,
             image,
@@ -65,7 +64,11 @@ impl FortunaApp {
             rx,
             elevated: fortuna_platform::is_elevated(),
             update_status: String::new(),
+        };
+        if app.settings.check_updates {
+            app.check_updates(context);
         }
+        app
     }
 
     fn text(&self, key: &str) -> &'static str {
@@ -96,7 +99,7 @@ impl FortunaApp {
                     .as_ref()
                     .is_some_and(|id| self.devices.iter().any(|device| &device.id == id))
                 {
-                    self.selected_device = self.devices.first().map(|device| device.id.clone());
+                    self.selected_device = None;
                 }
                 self.push_log(format!("Найдено устройств: {}", self.devices.len()));
             }
@@ -111,8 +114,14 @@ impl FortunaApp {
         else {
             return;
         };
-        match fortuna_image::inspect(&path) {
+        match fortuna_image::inspect_for_dd(&path) {
             Ok(info) => {
+                self.settings.mode = match info.kind {
+                    fortuna_core::ImageKind::RawImage | fortuna_core::ImageKind::LinuxIso => {
+                        WriteMode::Dd
+                    }
+                    _ => WriteMode::Iso,
+                };
                 self.push_log(format!("Образ: {} ({})", path.display(), info.kind));
                 self.settings.last_image = Some(path);
                 self.image = Some(info);
@@ -130,13 +139,9 @@ impl FortunaApp {
         }
     }
 
-    fn start_write(&mut self) {
+    fn start_write(&mut self, device: DeviceInfo, context: egui::Context) {
         let Some(image) = self.image.clone() else {
             self.status = self.text("select_image_first").to_string();
-            return;
-        };
-        let Some(device) = self.selected_device().cloned() else {
-            self.status = self.text("select_device_first").to_string();
             return;
         };
         if !self.elevated {
@@ -150,7 +155,11 @@ impl FortunaApp {
         self.progress = None;
         self.report = None;
         self.status = self.text("working").to_string();
-        self.push_log(format!("Запись на {} ({})", device.name, device.path.display()));
+        self.push_log(format!(
+            "Запись на {} ({})",
+            device.name,
+            device.path.display()
+        ));
 
         let tx_for_callback = self.tx.clone();
         let tx_for_errors = self.tx.clone();
@@ -161,22 +170,26 @@ impl FortunaApp {
         let target_size = device.size;
 
         std::thread::spawn(move || {
-            let result = fortuna_writer::write_image(
-                &source,
-                &target,
-                target_size,
-                &options,
-                move |event| {
-                    let should_stop = cancel.load(Ordering::Relaxed)
-                        && matches!(event, WriteEvent::Progress(_));
+            let callback_context = context.clone();
+            let result = (|| {
+                let current = fortuna_device::list_devices(!device.removable)?;
+                if !current.contains(&device) {
+                    return Err(fortuna_core::FortunaError::DeviceNotFound(
+                        device.to_string(),
+                    ));
+                }
+                fortuna_writer::write_image(&source, &target, target_size, &options, move |event| {
+                    let should_stop =
+                        cancel.load(Ordering::Relaxed) && !matches!(event, WriteEvent::Finished(_));
                     let _ = tx_for_callback.send(event);
+                    callback_context.request_repaint();
                     if should_stop {
                         ControlFlow::Break(())
                     } else {
                         ControlFlow::Continue(())
                     }
-                },
-            );
+                })
+            })();
             if let Err(error) = result {
                 let event = if matches!(error, fortuna_core::FortunaError::Cancelled) {
                     WriteEvent::Cancelled
@@ -184,6 +197,7 @@ impl FortunaApp {
                     WriteEvent::Failed(error.to_string())
                 };
                 let _ = tx_for_errors.send(event);
+                context.request_repaint();
             }
         });
     }
@@ -192,7 +206,7 @@ impl FortunaApp {
         WriteOptions {
             mode: self.settings.mode,
             scheme: self.settings.scheme,
-            fs: self.settings.fs,
+            fs: TargetFs::Fat32,
             hash: self.settings.hash,
             verify: self.settings.verify,
             wim_split: self.settings.wim_split,
@@ -231,22 +245,38 @@ impl FortunaApp {
         }
     }
 
-    fn check_updates(&mut self) {
+    fn check_updates(&mut self, context: egui::Context) {
         self.update_status = self.text("working").to_string();
-        match fortuna_updater::check(
-            fortuna_updater::DEFAULT_REPOSITORY,
-            env!("CARGO_PKG_VERSION"),
-        ) {
-            Ok(Some(release)) => {
-                self.update_status = format!("{} {}", self.text("update_available"), release.version)
-            }
-            Ok(None) => self.update_status = self.text("update_none").to_string(),
-            Err(error) => self.update_status = format!("{}: {error}", self.text("update_failed")),
-        }
+        let (tx, rx) = flume::bounded(1);
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(fortuna_updater::check(
+                fortuna_updater::DEFAULT_REPOSITORY,
+                env!("CARGO_PKG_VERSION"),
+            ));
+            context.request_repaint();
+        });
+    }
+
+    fn poll_updates(&mut self) {
+        let Some(rx) = &self.update_rx else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(flume::TryRecvError::Empty) => return,
+            Err(flume::TryRecvError::Disconnected) => Err(fortuna_core::FortunaError::Update(
+                self.text("update_failed").to_string(),
+            )),
+        };
+        self.update_rx = None;
+        self.update_status = match result {
+            Ok(Some(release)) => format!("{} {}", self.text("update_available"), release.version),
+            Ok(None) => self.text("update_none").to_string(),
+            Err(error) => format!("{}: {error}", self.text("update_failed")),
+        };
     }
 
     fn elevate(&mut self) {
-        let args: Vec<String> = std::env::args().collect();
+        let args: Vec<String> = std::env::args().skip(1).collect();
         match fortuna_platform::elevate(&args) {
             Ok(()) => std::process::exit(0),
             Err(error) => self.push_log(format!("Не удалось повысить права: {error}")),
@@ -256,6 +286,7 @@ impl FortunaApp {
 
 impl eframe::App for FortunaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_updates();
         while let Ok(event) = self.rx.try_recv() {
             self.handle_event(event);
         }
@@ -278,8 +309,14 @@ impl eframe::App for FortunaApp {
                     self.save();
                 }
                 ui.separator();
-                if ui.button(self.text("check_updates")).clicked() {
-                    self.check_updates();
+                if ui
+                    .add_enabled(
+                        self.update_rx.is_none(),
+                        egui::Button::new(self.text("check_updates")),
+                    )
+                    .clicked()
+                {
+                    self.check_updates(ui.ctx().clone());
                 }
                 if !self.update_status.is_empty() {
                     ui.label(self.update_status.as_str());
@@ -293,6 +330,7 @@ impl eframe::App for FortunaApp {
                     ui.colored_label(egui::Color32::YELLOW, self.text("not_elevated"));
                     ui.label(self.text("not_elevated_hint"));
                     if ui.button(self.text("elevate")).clicked() {
+                        self.save();
                         self.elevate();
                     }
                 });
@@ -385,34 +423,17 @@ impl eframe::App for FortunaApp {
                             ui.selectable_value(
                                 &mut self.settings.scheme,
                                 PartitionScheme::Mbr,
-                                &PartitionScheme::Mbr.to_string(),
+                                PartitionScheme::Mbr.to_string(),
                             );
                             ui.selectable_value(
                                 &mut self.settings.scheme,
                                 PartitionScheme::Gpt,
-                                &PartitionScheme::Gpt.to_string(),
+                                PartitionScheme::Gpt.to_string(),
                             );
                         });
-                    ui.label(self.text("filesystem"));
-                    egui::ComboBox::from_id_salt("fs")
-                        .selected_text(self.settings.fs.to_string())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.settings.fs,
-                                TargetFs::Fat32,
-                                &TargetFs::Fat32.to_string(),
-                            );
-                            ui.selectable_value(
-                                &mut self.settings.fs,
-                                TargetFs::ExFat,
-                                &TargetFs::ExFat.to_string(),
-                            );
-                            ui.selectable_value(
-                                &mut self.settings.fs,
-                                TargetFs::Ntfs,
-                                &TargetFs::Ntfs.to_string(),
-                            );
-                        });
+                    if self.settings.mode == WriteMode::Iso {
+                        ui.label(format!("{}: FAT32", self.text("filesystem")));
+                    }
                     ui.label(self.text("hash"));
                     egui::ComboBox::from_id_salt("hash")
                         .selected_text(self.settings.hash.to_string())
@@ -420,17 +441,17 @@ impl eframe::App for FortunaApp {
                             ui.selectable_value(
                                 &mut self.settings.hash,
                                 HashAlgorithm::Sha256,
-                                &HashAlgorithm::Sha256.to_string(),
+                                HashAlgorithm::Sha256.to_string(),
                             );
                             ui.selectable_value(
                                 &mut self.settings.hash,
                                 HashAlgorithm::Md5,
-                                &HashAlgorithm::Md5.to_string(),
+                                HashAlgorithm::Md5.to_string(),
                             );
                             ui.selectable_value(
                                 &mut self.settings.hash,
                                 HashAlgorithm::None,
-                                &HashAlgorithm::None.to_string(),
+                                HashAlgorithm::None.to_string(),
                             );
                         });
                     let verify_label = self.text("verify");
@@ -446,19 +467,23 @@ impl eframe::App for FortunaApp {
                 if let Some(progress) = &self.progress {
                     let fraction = progress.fraction();
                     ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .text(format!("{:.1}%", fraction * 100.0)),
+                        egui::ProgressBar::new(fraction).text(format!("{:.1}%", fraction * 100.0)),
                     );
                     ui.label(format!(
-                        "{}: {} / {}   {}: {}/с   {}: {:.1} с",
-                        self.text("progress"),
+                        "{}: {} / {}",
+                        progress.stage,
                         format_size(progress.written),
                         format_size(progress.total),
-                        self.text("speed"),
-                        format_size(progress.bytes_per_sec as u64),
-                        self.text("elapsed"),
-                        progress.written as f64 / progress.bytes_per_sec.max(1.0),
                     ));
+                    if progress.bytes_per_sec > 0.0 {
+                        ui.label(format!(
+                            "{}: {}/с   {}: {:.1} с",
+                            self.text("speed"),
+                            format_size(progress.bytes_per_sec as u64),
+                            self.text("elapsed"),
+                            progress.written as f64 / progress.bytes_per_sec,
+                        ));
+                    }
                 }
                 if let Some(report) = &self.report {
                     ui.label(format!(
@@ -474,13 +499,15 @@ impl eframe::App for FortunaApp {
                 ui.horizontal(|ui| {
                     let can_start = self.image.is_some()
                         && self.selected_device.is_some()
-                        && self.state == AppState::Idle;
-                    if ui.add_enabled(can_start, egui::Button::new(self.text("start"))).clicked() {
-                        self.start_write();
-                    }
-                    if self.state == AppState::Writing
-                        && ui.button(self.text("cancel")).clicked()
+                        && self.state == AppState::Idle
+                        && self.elevated;
+                    if ui
+                        .add_enabled(can_start, egui::Button::new(self.text("start")))
+                        .clicked()
                     {
+                        self.confirm_device = self.selected_device().cloned();
+                    }
+                    if self.state == AppState::Writing && ui.button(self.text("cancel")).clicked() {
                         self.cancel.store(true, Ordering::Relaxed);
                     }
                 });
@@ -496,5 +523,28 @@ impl eframe::App for FortunaApp {
                     });
             });
         });
+
+        if let Some(device) = self.confirm_device.clone() {
+            let modal = egui::Modal::new(egui::Id::unique("confirm_write")).show(ui.ctx(), |ui| {
+                ui.heading(self.text("confirm_write"));
+                ui.label(device.to_string());
+                ui.label(device.path.display().to_string());
+                if let Some(image) = &self.image {
+                    ui.label(image.path.display().to_string());
+                }
+                ui.horizontal(|ui| {
+                    if ui.button(self.text("cancel")).clicked() {
+                        self.confirm_device = None;
+                    }
+                    if ui.button(self.text("start")).clicked() {
+                        self.confirm_device = None;
+                        self.start_write(device, ui.ctx().clone());
+                    }
+                });
+            });
+            if modal.should_close() {
+                self.confirm_device = None;
+            }
+        }
     }
 }

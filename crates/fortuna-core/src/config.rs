@@ -1,6 +1,7 @@
 use crate::error::{FortunaError, Result};
 use crate::types::{HashAlgorithm, PartitionScheme, TargetFs, WriteMode};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,14 +54,19 @@ pub fn load() -> Result<AppSettings> {
     }
     let text = std::fs::read_to_string(&path)
         .map_err(|err| FortunaError::Config(format!("{}: {err}", path.display())))?;
-    toml::from_str(&text)
-        .map_err(|err| FortunaError::Config(format!("{}: {err}", path.display())))
+    toml::from_str(&text).map_err(|err| FortunaError::Config(format!("{}: {err}", path.display())))
 }
 
 pub fn save(settings: &AppSettings) -> Result<()> {
     let path = config_path();
-    let text = toml::to_string_pretty(settings)
-        .map_err(|err| FortunaError::Config(err.to_string()))?;
-    std::fs::write(&path, text)
-        .map_err(|err| FortunaError::Config(format!("{}: {err}", path.display())))
+    let text =
+        toml::to_string_pretty(settings).map_err(|err| FortunaError::Config(err.to_string()))?;
+    let save = || -> std::io::Result<()> {
+        let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        temp.write_all(text.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(&path)?;
+        Ok(())
+    };
+    save().map_err(|err| FortunaError::Config(format!("{}: {err}", path.display())))
 }

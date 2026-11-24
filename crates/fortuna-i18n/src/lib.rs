@@ -30,6 +30,8 @@ impl fmt::Display for Language {
 /// Перевод по ключу. Неизвестный ключ видно в UI — так проще найти опечатку.
 pub fn tr(language: Language, key: &str) -> &'static str {
     match (language, key) {
+        (Language::Ru, "confirm_write") => "Все данные на этом диске будут удалены",
+        (Language::En, "confirm_write") => "All data on this drive will be erased",
         (Language::Ru, "app_title") => "Fortuna — загрузочные флешки",
         (Language::En, "app_title") => "Fortuna — bootable USB creator",
 

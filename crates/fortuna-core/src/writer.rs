@@ -1,4 +1,4 @@
-//! Движок записи. Пока реализован DD-режим; ISO-режим — этап 4.
+//! Движок побайтовой записи DD и общие операции с файлами.
 
 use crate::error::{FortunaError, Result};
 use crate::types::{HashAlgorithm, Progress, WriteEvent, WriteOptions, WriteReport, WriteStage};
@@ -10,8 +10,109 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Размер блока записи. Достаточно крупный, чтобы не дёргать диск по мелочи,
-/// и достаточно мелкий, чтобы прогресс обновлялся плавно.
+pub fn open_image(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // FILE_SHARE_READ
+    }
+    Ok(options.open(path)?)
+}
+
+pub fn is_windows_physical_disk(path: &Path) -> bool {
+    cfg!(windows)
+        && path.to_str().is_some_and(|path| {
+            path.to_ascii_lowercase()
+                .strip_prefix(r"\\.\physicaldrive")
+                .is_some_and(|index| index.parse::<u32>().is_ok())
+        })
+}
+
+pub fn open_write_target(path: &Path, source: &File, expected_size: Option<u64>) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::{fs::FileTypeExt, fs::OpenOptionsExt};
+        if std::fs::metadata(path)?.file_type().is_block_device() {
+            options.custom_flags(libc::O_EXCL);
+        }
+    }
+    let target = options.open(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::{fs::FileTypeExt, io::AsRawFd};
+        if target.metadata()?.file_type().is_block_device() {
+            let mut sector_size = 0i32;
+            // BLKSSZGET writes the logical sector size to this integer.
+            if unsafe { libc::ioctl(target.as_raw_fd(), 0x1268, &mut sector_size) } == -1 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if sector_size != 512 {
+                return Err(FortunaError::NotImplemented(
+                    "логический сектор диска должен быть 512 байт",
+                ));
+            }
+            let capacity = (&target).seek(SeekFrom::End(0))?;
+            if expected_size.is_some_and(|size| size != capacity) {
+                return Err(FortunaError::DeviceNotFound(path.display().to_string()));
+            }
+        }
+    }
+    let _ = expected_size;
+    if !is_windows_physical_disk(path) {
+        check_distinct_files(source, &target)?;
+    }
+    Ok(target)
+}
+
+fn check_distinct_files(source: &File, target: &File) -> Result<()> {
+    if same_file::Handle::from_file(source.try_clone()?)?
+        == same_file::Handle::from_file(target.try_clone()?)?
+    {
+        return Err(FortunaError::InvalidImage(
+            "образ и цель указывают на один файл".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn hash_file(
+    file: &mut File,
+    algorithm: HashAlgorithm,
+    callback: &mut impl FnMut(WriteEvent) -> ControlFlow<()>,
+) -> Result<Option<String>> {
+    if algorithm == HashAlgorithm::None {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Hasher::new(algorithm);
+    let total = file.metadata()?.len();
+    let mut buffer = vec![0; CHUNK];
+    let mut written = 0;
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+        written += count as u64;
+        send(
+            callback,
+            WriteEvent::Progress(Progress {
+                stage: crate::types::WriteStage::Preparing,
+                written,
+                total,
+                bytes_per_sec: 0.0,
+            }),
+        )?;
+    }
+    Ok(hasher.finish())
+}
+
+// Ограничивает объём одного чтения или записи.
 const CHUNK: usize = 2 * 1024 * 1024;
 
 enum Hasher {
@@ -39,8 +140,8 @@ impl Hasher {
 
     fn finish(self) -> Option<String> {
         match self {
-            Self::Sha256(hasher) => Some(hex(&hasher.finalize())),
-            Self::Md5(hasher) => Some(hex(&hasher.finalize())),
+            Self::Sha256(hasher) => Some(hex(hasher.finalize())),
+            Self::Md5(hasher) => Some(hex(hasher.finalize())),
             Self::None => None,
         }
     }
@@ -54,10 +155,7 @@ fn hex(bytes: impl AsRef<[u8]>) -> String {
     result
 }
 
-fn send(
-    callback: &mut impl FnMut(WriteEvent) -> ControlFlow<()>,
-    event: WriteEvent,
-) -> Result<()> {
+fn send(callback: &mut impl FnMut(WriteEvent) -> ControlFlow<()>, event: WriteEvent) -> Result<()> {
     if callback(event).is_break() {
         Err(FortunaError::Cancelled)
     } else {
@@ -101,12 +199,23 @@ pub fn write_dd<S, T>(
     target: &mut T,
     total: u64,
     options: &WriteOptions,
-    mut on_event: impl FnMut(WriteEvent) -> ControlFlow<()>,
+    on_event: impl FnMut(WriteEvent) -> ControlFlow<()>,
 ) -> Result<WriteReport>
 where
     S: Read + Seek,
     T: Read + Write + Seek,
 {
+    write_dd_inner(source, target, total, options, on_event, |_| Ok(()))
+}
+
+fn write_dd_inner<S: Read + Seek, T: Read + Write + Seek>(
+    source: &mut S,
+    target: &mut T,
+    total: u64,
+    options: &WriteOptions,
+    mut on_event: impl FnMut(WriteEvent) -> ControlFlow<()>,
+    sync: impl FnOnce(&T) -> std::io::Result<()>,
+) -> Result<WriteReport> {
     if total == 0 {
         return Err(FortunaError::InvalidImage(
             "образ имеет нулевой размер".to_string(),
@@ -127,10 +236,13 @@ where
     let mut last_emit = Instant::now();
 
     while written < total {
-        let want = CHUNK.min((total - written) as usize);
+        let want = (total - written).min(CHUNK as u64) as usize;
         let read = read_full(source, &mut buffer[..want])?;
-        if read == 0 {
-            break;
+        if read != want {
+            return Err(FortunaError::InvalidImage(format!(
+                "образ оборвался: прочитано {} из {total} байт",
+                written + read as u64
+            )));
         }
         target.write_all(&buffer[..read])?;
         hasher.update(&buffer[..read]);
@@ -151,12 +263,8 @@ where
         }
     }
 
-    if written != total {
-        return Err(FortunaError::InvalidImage(format!(
-            "образ оборвался: прочитано {written} из {total} байт"
-        )));
-    }
     target.flush()?;
+    sync(target)?;
     let hash = hasher.finish();
 
     let mut verified = false;
@@ -172,27 +280,23 @@ where
         let mut position = 0u64;
 
         while position < total {
-            let want = CHUNK.min((total - position) as usize);
+            let want = (total - position).min(CHUNK as u64) as usize;
             let a = read_full(source, &mut from_source[..want])?;
             let b = read_full(target, &mut from_target[..want])?;
-            if a != b || from_source[..a] != from_target[..b] {
+            if a != want || b != want || from_source[..a] != from_target[..b] {
                 return Err(FortunaError::InvalidImage(format!(
                     "несовпадение данных на смещении {position}"
                 )));
             }
-            if a == 0 {
-                break;
-            }
             position += a as u64;
-            if position % (8 * CHUNK as u64) == 0 || position == total {
+            if position.is_multiple_of(8 * CHUNK as u64) || position == total {
                 send(
                     &mut on_event,
                     WriteEvent::Progress(Progress {
                         stage: WriteStage::Verifying,
                         written: position,
                         total,
-                        bytes_per_sec: position as f64
-                            / started.elapsed().as_secs_f64().max(1e-6),
+                        bytes_per_sec: position as f64 / started.elapsed().as_secs_f64().max(1e-6),
                     }),
                 )?;
             }
@@ -201,7 +305,7 @@ where
     }
 
     let report = write_report(written, started.elapsed(), hash, verified);
-    send(&mut on_event, WriteEvent::Finished(report.clone()))?;
+    let _ = on_event(WriteEvent::Finished(report.clone()));
     Ok(report)
 }
 
@@ -212,15 +316,43 @@ pub fn write_dd_to_path(
     options: &WriteOptions,
     on_event: impl FnMut(WriteEvent) -> ControlFlow<()>,
 ) -> Result<WriteReport> {
-    let mut source_file = File::open(source)?;
+    write_dd_to_path_bounded(source, target, None, options, on_event)
+}
+
+pub fn write_dd_to_path_bounded(
+    source: &Path,
+    target: &Path,
+    capacity: Option<u64>,
+    options: &WriteOptions,
+    on_event: impl FnMut(WriteEvent) -> ControlFlow<()>,
+) -> Result<WriteReport> {
+    let mut source_file = open_image(source)?;
     let total = source_file.metadata()?.len();
-    let mut target_file = OpenOptions::new().read(true).write(true).open(target)?;
-    write_dd(
+    if capacity.is_some_and(|size| total > size) {
+        return Err(FortunaError::InvalidImage(
+            "образ не помещается на диск".into(),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    let linux_block_target = {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(target)?.file_type().is_block_device()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let linux_block_target = false;
+    if (is_windows_physical_disk(target) || linux_block_target) && !total.is_multiple_of(512) {
+        return Err(FortunaError::InvalidImage(
+            "размер DD-образа должен быть кратен 512 байтам".into(),
+        ));
+    }
+    let mut target_file = open_write_target(target, &source_file, capacity)?;
+    write_dd_inner(
         &mut source_file,
         &mut target_file,
         total,
         options,
         on_event,
+        File::sync_all,
     )
 }
 
@@ -336,5 +468,27 @@ mod tests {
             |_| ControlFlow::Continue(()),
         );
         assert!(matches!(result, Err(FortunaError::InvalidImage(_))));
+    }
+    #[test]
+    fn dd_rejects_target_alias_and_insufficient_capacity() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.img");
+        let alias = directory.path().join("alias.img");
+        let destination = directory.path().join("destination.img");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::hard_link(&source, &alias).unwrap();
+        std::fs::write(&destination, b"existing").unwrap();
+        let options = WriteOptions::default();
+        assert!(
+            write_dd_to_path(&source, &alias, &options, |_| ControlFlow::Continue(())).is_err()
+        );
+        assert!(
+            write_dd_to_path_bounded(&source, &destination, Some(5), &options, |_| {
+                ControlFlow::Continue(())
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), b"source");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing");
     }
 }

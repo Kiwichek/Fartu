@@ -4,16 +4,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// Режим записи: копирование содержимого ISO с созданием разметки, или побайтовая запись.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum WriteMode {
+    #[default]
     Iso,
     Dd,
-}
-
-impl Default for WriteMode {
-    fn default() -> Self {
-        Self::Iso
-    }
 }
 
 impl fmt::Display for WriteMode {
@@ -26,41 +21,31 @@ impl fmt::Display for WriteMode {
 }
 
 /// Схема разделов загрузочной флешки.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PartitionScheme {
-    /// BIOS / UEFI-CSM, активный раздел, загрузочный код в MBR.
+    /// MBR с FAT32 для UEFI-совместимых устройств.
+    #[default]
     Mbr,
     /// Современный UEFI, ESP-раздел.
     Gpt,
 }
 
-impl Default for PartitionScheme {
-    fn default() -> Self {
-        Self::Mbr
-    }
-}
-
 impl fmt::Display for PartitionScheme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Mbr => "MBR (BIOS/UEFI-CSM)",
+            Self::Mbr => "MBR (UEFI)",
             Self::Gpt => "GPT (UEFI)",
         })
     }
 }
 
 /// Файловая система целевого раздела.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TargetFs {
+    #[default]
     Fat32,
     ExFat,
     Ntfs,
-}
-
-impl Default for TargetFs {
-    fn default() -> Self {
-        Self::Fat32
-    }
 }
 
 impl fmt::Display for TargetFs {
@@ -74,17 +59,12 @@ impl fmt::Display for TargetFs {
 }
 
 /// Алгоритм хэширования образа.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum HashAlgorithm {
+    #[default]
     Sha256,
     Md5,
     None,
-}
-
-impl Default for HashAlgorithm {
-    fn default() -> Self {
-        Self::Sha256
-    }
 }
 
 impl fmt::Display for HashAlgorithm {
@@ -132,12 +112,12 @@ pub struct ImageInfo {
 impl ImageInfo {
     /// Windows-образ с install.wim больше 4 ГБ требует разбиения на .swm для FAT32.
     pub fn wim_needs_split(&self) -> bool {
-        self.wim_size.is_some_and(|size| size > 4 * 1024 * 1024 * 1024)
+        self.wim_size.is_some_and(|size| size > u32::MAX as u64)
     }
 }
 
 /// Физическое устройство, доступное для записи.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInfo {
     pub id: String,
     pub path: PathBuf,
@@ -145,6 +125,8 @@ pub struct DeviceInfo {
     pub size: u64,
     pub removable: bool,
     pub bus: String,
+    #[serde(default)]
+    pub serial: Option<String>,
 }
 
 impl fmt::Display for DeviceInfo {

@@ -18,6 +18,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Fortuna",
         options,
-        Box::new(move |_ctx| Ok(Box::new(FortunaApp::new(settings)))),
+        Box::new(move |ctx| Ok(Box::new(FortunaApp::new(settings, ctx.egui_ctx.clone())))),
     )
 }

@@ -9,5 +9,10 @@ repository.workspace = true
 [dependencies]
 fortuna-core.workspace = true
 
+hadris-fs = "=3.0.0-rc.4"
+hadris-storage = "=3.0.0-rc.4"
+hadris-udf = { version = "=3.0.0-rc.4", default-features = false, features = ["std", "sync"] }
+
 [dev-dependencies]
+hadris-udf = { version = "=3.0.0-rc.4", features = ["write"] }
 tempfile = "3"

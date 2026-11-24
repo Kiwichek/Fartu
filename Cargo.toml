@@ -20,7 +20,7 @@ edition = "2024"
 authors = ["Kiwichek"]
 license = "Proprietary"
 repository = "https://github.com/Kiwichek/Fartu"
-rust-version = "1.85"
+rust-version = "1.95"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

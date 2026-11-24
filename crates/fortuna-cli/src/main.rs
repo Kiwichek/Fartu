@@ -2,15 +2,19 @@
 
 use clap::{Parser, ValueEnum};
 use fortuna_core::{
-    format_size, FortunaError, HashAlgorithm, PartitionScheme, Result, TargetFs, WriteEvent,
-    WriteMode, WriteOptions,
+    FortunaError, HashAlgorithm, PartitionScheme, Result, TargetFs, WriteEvent, WriteMode,
+    WriteOptions, format_size,
 };
 use std::io::{self, Write};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "fortuna", version, about = "Запись загрузочных флешек и дисков")]
+#[command(
+    name = "fortuna",
+    version,
+    about = "Запись загрузочных флешек и дисков"
+)]
 struct Cli {
     /// Путь к образу ISO или RAW
     #[arg(long, value_name = "ПУТЬ")]
@@ -105,7 +109,11 @@ fn run(cli: Cli) -> Result<()> {
                 device.path.display(),
                 device.name,
                 format_size(device.size),
-                if device.removable { "съёмный" } else { "внутренний" }
+                if device.removable {
+                    "съёмный"
+                } else {
+                    "внутренний"
+                }
             );
         }
         return Ok(());
@@ -125,7 +133,11 @@ fn run(cli: Cli) -> Result<()> {
     let image_path = cli
         .image
         .ok_or_else(|| FortunaError::InvalidImage("укажите --image".to_string()))?;
-    let image = fortuna_image::inspect(&image_path)?;
+    let image = if matches!(cli.mode, ModeArg::Dd) && !cli.inspect {
+        fortuna_image::inspect_for_dd(&image_path)?
+    } else {
+        fortuna_image::inspect(&image_path)?
+    };
     println!(
         "Образ: {} | {} | {}",
         image.path.display(),
@@ -152,9 +164,18 @@ fn run(cli: Cli) -> Result<()> {
     if !fortuna_platform::is_elevated() {
         return Err(FortunaError::PermissionDenied);
     }
-    if !cli.yes && !confirm(&device.name, &image.path.to_string_lossy())? {
+    if !cli.yes
+        && !confirm(
+            &format!("{} ({})", device, device.path.display()),
+            &image.path.to_string_lossy(),
+        )?
+    {
         println!("Отменено");
         return Ok(());
+    }
+
+    if !fortuna_device::list_devices(cli.show_internal)?.contains(&device) {
+        return Err(FortunaError::DeviceNotFound(device.to_string()));
     }
 
     let options = WriteOptions {
@@ -180,12 +201,8 @@ fn run(cli: Cli) -> Result<()> {
         wim_split: !cli.no_wim_split,
     };
 
-    let report = fortuna_writer::write_image(
-        &image_path,
-        &device.path,
-        device.size,
-        &options,
-        |event| {
+    let report =
+        fortuna_writer::write_image(&image_path, &device.path, device.size, &options, |event| {
             match event {
                 WriteEvent::Progress(progress) => {
                     let percent = progress.fraction() * 100.0;
@@ -203,8 +220,7 @@ fn run(cli: Cli) -> Result<()> {
                 WriteEvent::Cancelled => println!("\nОтменено"),
             }
             ControlFlow::Continue(())
-        },
-    )?;
+        })?;
     println!(
         "Готово: {} за {:.1} c, {}/с{}",
         format_size(report.bytes),

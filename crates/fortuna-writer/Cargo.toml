@@ -10,3 +10,4 @@ repository.workspace = true
 fortuna-core.workspace = true
 fortuna-image.workspace = true
 fortuna-boot.workspace = true
+fortuna-device.workspace = true

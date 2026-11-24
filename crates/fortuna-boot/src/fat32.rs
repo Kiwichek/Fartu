@@ -3,7 +3,9 @@
 //! резервные копии загрузочного сектора и FSInfo.
 
 use fortuna_core::{FortunaError, Result};
+use fortuna_image::IsoEntry;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 
 const SECTOR: u64 = 512;
 const END_CHAIN: u32 = 0x0fff_ffff;
@@ -14,15 +16,14 @@ struct Node {
     is_dir: bool,
     first_cluster: Option<u32>,
     size: u64,
-    extent: u64,
-    offset: u64,
+    image_entry: Option<IsoEntry>,
+    source: Option<PathBuf>,
     short: [u8; 11],
     lfn: Option<Vec<u16>>,
-    header_patch: Option<(u16, u16)>,
 }
 
-pub struct Fat32Writer<T: Write + Seek> {
-    target: T,
+pub struct Fat32Writer<'a> {
+    target: &'a mut std::fs::File,
     partition_lba: u64,
     partition_sectors: u64,
     spc: u64,
@@ -38,9 +39,9 @@ pub struct Fat32Writer<T: Write + Seek> {
     nodes: Vec<Node>,
 }
 
-impl<T: Write + Seek> Fat32Writer<T> {
+impl<'a> Fat32Writer<'a> {
     pub fn new(
-        target: T,
+        target: &'a mut std::fs::File,
         partition_lba: u64,
         partition_sectors: u64,
         label: &str,
@@ -49,27 +50,22 @@ impl<T: Write + Seek> Fat32Writer<T> {
         let reserved = 32u64;
         let num_fats = 2u64;
 
-        let mut fat_sectors = 1u64;
-        let mut clusters = 0u64;
-        for _ in 0..8 {
-            let data = partition_sectors
-                .saturating_sub(reserved + num_fats * fat_sectors);
-            clusters = data / spc;
-            let needed = ((clusters + 2) * 4 + SECTOR - 1) / SECTOR;
-            if needed == fat_sectors {
-                break;
-            }
-            fat_sectors = needed;
-        }
-        if clusters < 8 {
+        if partition_sectors > u32::MAX as u64 {
             return Err(FortunaError::InvalidImage(
-                "раздел слишком мал для FAT32".to_string(),
+                "раздел слишком велик для FAT32".into(),
+            ));
+        }
+        let available = partition_sectors.saturating_sub(reserved);
+        let fat_sectors = (available + 2 * spc).div_ceil(128 * spc + num_fats);
+        let clusters = available.saturating_sub(num_fats * fat_sectors) / spc;
+        if !(65_525..0x0fff_ffee).contains(&clusters) {
+            return Err(FortunaError::InvalidImage(
+                "размер раздела вне допустимого диапазона FAT32".into(),
             ));
         }
 
         let mut label_bytes = [b' '; 11];
-        let truncated: String = label.chars().take(11).collect();
-        for (index, byte) in truncated.bytes().enumerate() {
+        for (index, byte) in label.bytes().take(11).enumerate() {
             label_bytes[index] = byte.to_ascii_uppercase();
         }
 
@@ -104,39 +100,52 @@ impl<T: Write + Seek> Fat32Writer<T> {
                 is_dir: true,
                 first_cluster: Some(2),
                 size: 0,
-                extent: 0,
-                offset: 0,
+                image_entry: None,
+                source: None,
                 short: [b' '; 11],
                 lfn: None,
-                header_patch: None,
             }],
         })
     }
 
     /// Добавить запись из ISO. Промежуточные каталоги создаются автоматически.
-    pub fn add_entry(
-        &mut self,
-        path: &str,
-        size: u64,
-        extent: u64,
-        offset: u64,
-        is_dir: bool,
-    ) -> Result<usize> {
-        let parts: Vec<&str> = path
-            .split('/')
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .collect();
-        if parts.is_empty() {
-            return Ok(0);
+    pub fn add_entry(&mut self, entry: IsoEntry, source: Option<PathBuf>) -> Result<()> {
+        let IsoEntry {
+            path, size, is_dir, ..
+        } = &entry;
+        let (size, is_dir) = (*size, *is_dir);
+        if !is_dir && size > u32::MAX as u64 {
+            return Err(FortunaError::InvalidImage(format!(
+                "файл слишком велик для FAT32: {path}"
+            )));
         }
+        let parts: Vec<_> = path.split('/').collect();
         let mut parent = 0usize;
         for (index, part) in parts.iter().enumerate() {
+            if part.is_empty()
+                || part.len() > 4 * 255
+                || part.encode_utf16().count() > 255
+                || part.ends_with([' ', '.'])
+                || part
+                    .chars()
+                    .any(|c| c.is_control() || "\"*:<>?\\|".contains(c))
+            {
+                return Err(FortunaError::InvalidImage(format!(
+                    "недопустимое имя FAT32: {path}"
+                )));
+            }
             let last = index + 1 == parts.len();
             let directory = !last || is_dir;
-            if let Some(found) = self.nodes.iter().position(|node| {
-                node.parent == parent && node.name.eq_ignore_ascii_case(part)
-            }) {
+            if let Some(found) = self
+                .nodes
+                .iter()
+                .position(|node| node.parent == parent && node.name.eq_ignore_ascii_case(part))
+            {
+                if !directory || !self.nodes[found].is_dir {
+                    return Err(FortunaError::InvalidImage(format!(
+                        "конфликт имён FAT32: {path}"
+                    )));
+                }
                 parent = found;
                 continue;
             }
@@ -148,35 +157,18 @@ impl<T: Write + Seek> Fat32Writer<T> {
                 is_dir: directory,
                 first_cluster: None,
                 size: if last && !is_dir { size } else { 0 },
-                extent,
-                offset,
+                image_entry: last.then(|| entry.clone()),
+                source: if last { source.clone() } else { None },
                 short,
                 lfn,
-                header_patch: None,
             });
             parent = index;
         }
-        Ok(parent)
-    }
-
-    /// Добавить часть разбитого WIM: в заголовок первой строки записываются
-    /// флаг SPANNED, номер части и общее число частей.
-    pub fn add_wim_part(
-        &mut self,
-        path: &str,
-        size: u64,
-        extent: u64,
-        offset: u64,
-        part: u16,
-        total: u16,
-    ) -> Result<()> {
-        let index = self.add_entry(path, size, extent, offset, false)?;
-        self.nodes[index].header_patch = Some((part, total));
         Ok(())
     }
 
     fn make_short_name(&self, parent: usize, name: &str) -> ([u8; 11], Option<Vec<u16>>) {
-        let ascii = name.chars().all(|c| c.is_ascii());
+        let ascii = name.is_ascii();
         let upper = name.to_ascii_uppercase();
         let (stem, ext) = match upper.rsplit_once('.') {
             Some((a, b)) if !a.is_empty() && b.len() <= 3 => (a, b),
@@ -185,14 +177,25 @@ impl<T: Write + Seek> Fat32Writer<T> {
         let is_83 = ascii
             && stem.len() <= 8
             && ext.len() <= 3
-            && stem.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-            && ext.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+            && stem
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            && ext
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
 
         let mut short = [b' '; 11];
         if is_83 {
             short[..stem.len()].copy_from_slice(stem.as_bytes());
             short[8..8 + ext.len()].copy_from_slice(ext.as_bytes());
-            return (short, None);
+            if !self
+                .nodes
+                .iter()
+                .any(|node| node.parent == parent && node.short == short)
+            {
+                let long = (name != upper).then(|| name.encode_utf16().collect());
+                return (short, long);
+            }
         }
 
         let clean: String = upper
@@ -209,12 +212,13 @@ impl<T: Write + Seek> Fat32Writer<T> {
         loop {
             let suffix = format!("~{number}");
             let mut candidate = [b' '; 11];
-            let base = format!("{clean}{suffix}");
+            let base = format!("{}{suffix}", &clean[..clean.len().min(8 - suffix.len())]);
             candidate[..base.len().min(8)].copy_from_slice(&base.as_bytes()[..base.len().min(8)]);
             candidate[8..8 + ext.len().min(3)].copy_from_slice(&ext.as_bytes()[..ext.len().min(3)]);
-            let taken = self.nodes.iter().any(|node| {
-                node.parent == parent && node.short == candidate
-            });
+            let taken = self
+                .nodes
+                .iter()
+                .any(|node| node.parent == parent && node.short == candidate);
             if !taken {
                 return (candidate, Some(name.encode_utf16().collect()));
             }
@@ -224,7 +228,9 @@ impl<T: Write + Seek> Fat32Writer<T> {
 
     fn alloc_clusters(&mut self, count: u32) -> Result<u32> {
         if self.next_free as u64 + count as u64 > self.clusters + 2 {
-            return Err(FortunaError::InvalidImage("FAT32: нет свободных кластеров".to_string()));
+            return Err(FortunaError::InvalidImage(
+                "FAT32: нет свободных кластеров".to_string(),
+            ));
         }
         let first = self.next_free;
         for offset in 0..count {
@@ -240,8 +246,7 @@ impl<T: Write + Seek> Fat32Writer<T> {
     }
 
     fn cluster_offset(&self, cluster: u32) -> u64 {
-        self.partition_lba * SECTOR
-            + (self.data_start + (cluster as u64 - 2) * self.spc) * SECTOR
+        self.partition_lba * SECTOR + (self.data_start + (cluster as u64 - 2) * self.spc) * SECTOR
     }
 
     fn write_at(&mut self, lba: u64, data: &[u8]) -> Result<()> {
@@ -250,104 +255,109 @@ impl<T: Write + Seek> Fat32Writer<T> {
         Ok(())
     }
 
-    /// Записать Structures FAT32 и все файлы. `iso` — открытый ISO-образ.
-    pub fn finalize<R: Read + Seek>(
-        &mut self,
-        iso: &mut R,
-        on_progress: &mut impl FnMut(u64, u64),
-    ) -> Result<()> {
-        self.write_boot_sectors()?;
-
-        let cluster_bytes = (self.spc * SECTOR) as usize;
-        let mut total_bytes = 0u64;
-        for node in &self.nodes {
-            if !node.is_dir {
-                total_bytes += node.size;
-            }
+    /// Выделить место для файлов и записей каталогов до первой записи на диск.
+    pub fn allocate(&mut self) -> Result<()> {
+        let cluster_bytes = self.spc * SECTOR;
+        let mut directory_slots = vec![2u64; self.nodes.len()];
+        directory_slots[0] = 1;
+        for node in &self.nodes[1..] {
+            directory_slots[node.parent] += 1 + node
+                .lfn
+                .as_ref()
+                .map_or(0, |name| name.len().div_ceil(13) as u64);
         }
-        let mut done = 0u64;
-
-        // Pass A: выделить кластеры и скопировать данные файлов.
-        let file_indices: Vec<usize> = (1..self.nodes.len())
-            .filter(|&index| !self.nodes[index].is_dir)
-            .collect();
-        for index in file_indices {
+        for (index, slots) in directory_slots.into_iter().enumerate() {
             let node = &self.nodes[index];
-            let clusters = ((node.size + cluster_bytes as u64 - 1) / cluster_bytes as u64).max(1);
-            let first = self.alloc_clusters(clusters as u32)?;
-            self.nodes[index].first_cluster = Some(first);
-            self.copy_file(iso, index, first, cluster_bytes, &mut done, total_bytes, on_progress)?;
-        }
-
-        // Pass B: выделить кластеры под каталоги.
-        let dir_indices: Vec<usize> = (0..self.nodes.len())
-            .filter(|&index| self.nodes[index].is_dir)
-            .collect();
-        for &index in &dir_indices {
+            let bytes = if node.is_dir { slots * 32 } else { node.size };
+            let count = bytes.div_ceil(cluster_bytes) as u32;
             if index == 0 {
-                continue;
+                if count > 1 {
+                    self.fat[2] = self.alloc_clusters(count - 1)?;
+                }
+            } else if count > 0 {
+                self.nodes[index].first_cluster = Some(self.alloc_clusters(count)?);
             }
-            let child_count = self.nodes.iter().filter(|node| node.parent == index).count() + 2;
-            let bytes = (child_count as u64 * 32 + 15) / 16 * 16;
-            let clusters = (bytes + cluster_bytes as u64 - 1) / cluster_bytes as u64;
-            let first = self.alloc_clusters(clusters.max(1) as u32)?;
-            self.nodes[index].first_cluster = Some(first);
         }
-
-        // Pass C: записать содержимое каталогов.
-        for index in dir_indices {
-            self.write_directory(index, cluster_bytes)?;
-        }
-
-        self.write_fat()?;
-        self.write_fsinfo()?;
-        self.target.flush()?;
         Ok(())
     }
 
-    fn copy_file<R: Read + Seek>(
+    pub fn finish(
         &mut self,
-        iso: &mut R,
-        index: usize,
-        first: u32,
-        cluster_bytes: usize,
-        done: &mut u64,
+        iso: &mut std::fs::File,
+        verify: bool,
+        on_progress: &mut impl FnMut(bool, u64, u64) -> Result<()>,
+    ) -> Result<u64> {
+        self.write_boot_sectors()?;
+        let total = self
+            .nodes
+            .iter()
+            .filter(|node| !node.is_dir)
+            .map(|node| node.size)
+            .sum();
+        self.transfer(iso, false, total, on_progress)?;
+        let cluster_bytes = (self.spc * SECTOR) as usize;
+        for index in 0..self.nodes.len() {
+            if self.nodes[index].is_dir {
+                self.write_directory(index, cluster_bytes)?;
+            }
+        }
+        self.write_fat()?;
+        self.write_fsinfo()?;
+        self.target.sync_all()?;
+        if verify {
+            self.transfer(iso, true, total, on_progress)?;
+        }
+        Ok(total)
+    }
+
+    fn transfer(
+        &mut self,
+        iso: &mut std::fs::File,
+        verify: bool,
         total: u64,
-        on_progress: &mut impl FnMut(u64, u64),
+        on_progress: &mut impl FnMut(bool, u64, u64) -> Result<()>,
     ) -> Result<()> {
-        let node = &self.nodes[index];
-        let mut position = 0u64;
-        let mut cluster = first;
-        let mut buffer = vec![0u8; cluster_bytes.min(1024 * 1024)];
-        while position < node.size {
-            let want = buffer.len().min((node.size - position) as usize);
-            read_at(
-                iso,
-                node.extent * 2048 + node.offset + position,
-                &mut buffer[..want],
-            )?;
-            if position == 0 && want >= 44 {
-                if let Some((part, total)) = node.header_patch {
-                    let flags = u32::from_le_bytes(buffer[16..20].try_into().unwrap());
-                    buffer[16..20].copy_from_slice(&(flags | 0x08).to_le_bytes());
-                    buffer[40..42].copy_from_slice(&part.to_le_bytes());
-                    buffer[42..44].copy_from_slice(&total.to_le_bytes());
+        // Все цепочки файлов выделены непрерывно. Последний сектор дополняется нулями.
+        let mut buffer = vec![0; 1024 * 1024];
+        let mut actual = vec![0; buffer.len()];
+        let mut done = 0;
+        on_progress(verify, done, total)?;
+        for node in &self.nodes {
+            let Some(first) = node.first_cluster.filter(|_| !node.is_dir) else {
+                continue;
+            };
+            let entry = node.image_entry.as_ref().unwrap();
+            let mut file;
+            let mut contents;
+            let source: &mut dyn Read = if let Some(path) = &node.source {
+                file = std::fs::File::open(path)?;
+                &mut file
+            } else {
+                contents = entry.reader(iso);
+                &mut contents
+            };
+            self.target
+                .seek(SeekFrom::Start(self.cluster_offset(first)))?;
+            let mut remaining = node.size;
+            while remaining > 0 {
+                let want = remaining.min(buffer.len() as u64) as usize;
+                let aligned = want.next_multiple_of(SECTOR as usize);
+                source.read_exact(&mut buffer[..want])?;
+                if verify {
+                    self.target.read_exact(&mut actual[..aligned])?;
+                    if actual[..want] != buffer[..want] {
+                        return Err(FortunaError::InvalidImage(format!(
+                            "данные файла {} на диске отличаются от образа",
+                            node.name
+                        )));
+                    }
+                } else {
+                    buffer[want..aligned].fill(0);
+                    self.target.write_all(&buffer[..aligned])?;
                 }
-            }
-            let target_offset = self.cluster_offset(cluster)
-                + (position % cluster_bytes as u64);
-            self.target.seek(SeekFrom::Start(target_offset))?;
-            self.target.write_all(&buffer[..want])?;
-            position += want as u64;
-            *done += want as u64;
-            if position % (cluster_bytes as u64 * 32) == 0 || position == node.size {
-                on_progress(*done, total);
-            }
-            if position % cluster_bytes as u64 == 0 {
-                cluster = self.fat[cluster as usize];
-                if cluster >= 0x0fff_fff0 {
-                    break;
-                }
+                remaining -= want as u64;
+                done += want as u64;
+                on_progress(verify, done, total)?;
             }
         }
         Ok(())
@@ -362,7 +372,11 @@ impl<T: Write + Seek> Fat32Writer<T> {
             entries.push(volume);
         } else {
             let node = &self.nodes[index];
-            let parent_cluster = self.nodes[node.parent].first_cluster.unwrap_or(0);
+            let parent_cluster = if node.parent == 0 {
+                0
+            } else {
+                self.nodes[node.parent].first_cluster.unwrap()
+            };
             entries.push(dot_entry(b".          ", 0x10, node.first_cluster.unwrap()));
             entries.push(dot_entry(b"..         ", 0x10, parent_cluster));
         }
@@ -377,13 +391,13 @@ impl<T: Write + Seek> Fat32Writer<T> {
             if let Some(lfn) = &node.lfn {
                 let checksum = lfn_checksum(&node.short);
                 let chunks = lfn.chunks(13).collect::<Vec<_>>();
-                let count = chunks.len().min(20);
+                let count = chunks.len();
                 for position in (0..count).rev() {
                     let order = (position as u8 + 1) | if position + 1 == count { 0x40 } else { 0 };
                     entries.push(lfn_entry(order, chunks[position], checksum));
                 }
             }
-            entries.push(main_entry(&node.short, attr, cluster, node.size.min(u32::MAX as u64) as u32));
+            entries.push(main_entry(&node.short, attr, cluster, node.size as u32));
         }
 
         let first = self.nodes[index].first_cluster.unwrap();
@@ -407,7 +421,12 @@ impl<T: Write + Seek> Fat32Writer<T> {
         Ok(())
     }
 
-    fn write_cluster(&mut self, cluster: u32, entries: &[[u8; 32]], cluster_bytes: usize) -> Result<()> {
+    fn write_cluster(
+        &mut self,
+        cluster: u32,
+        entries: &[[u8; 32]],
+        cluster_bytes: usize,
+    ) -> Result<()> {
         let mut data = vec![0u8; cluster_bytes];
         for (index, entry) in entries.iter().enumerate() {
             data[index * 32..index * 32 + 32].copy_from_slice(entry);
@@ -445,17 +464,18 @@ impl<T: Write + Seek> Fat32Writer<T> {
         boot[24..26].copy_from_slice(&63u16.to_le_bytes());
         boot[26..28].copy_from_slice(&255u16.to_le_bytes());
         boot[28..32].copy_from_slice(&(self.partition_lba as u32).to_le_bytes());
-        boot[32..36].copy_from_slice(&(self.partition_sectors.min(u32::MAX as u64) as u32).to_le_bytes());
+        boot[32..36]
+            .copy_from_slice(&(self.partition_sectors.min(u32::MAX as u64) as u32).to_le_bytes());
         boot[36..40].copy_from_slice(&(self.fat_sectors as u32).to_le_bytes());
         boot[44..48].copy_from_slice(&2u32.to_le_bytes());
         boot[48..50].copy_from_slice(&1u16.to_le_bytes());
         boot[50..52].copy_from_slice(&6u16.to_le_bytes());
-        boot[0x5a..0x5c].copy_from_slice(&[0xeb, 0xfe]); // бесконечный цикл
-        boot[0x1c0] = 0x80;
-        boot[0x1c2] = 0x29;
-        boot[0x1c3..0x1c7].copy_from_slice(&self.volume_id.to_le_bytes());
-        boot[0x1c7..0x1d2].copy_from_slice(&self.label);
-        boot[0x1d2..0x1da].copy_from_slice(b"FAT32   ");
+        boot[90..96].copy_from_slice(&[0xcd, 0x18, 0xfa, 0xf4, 0xeb, 0xfd]);
+        boot[64] = 0x80;
+        boot[66] = 0x29;
+        boot[67..71].copy_from_slice(&self.volume_id.to_le_bytes());
+        boot[71..82].copy_from_slice(&self.label);
+        boot[82..90].copy_from_slice(b"FAT32   ");
         boot[0x1fe..0x200].copy_from_slice(&[0x55, 0xaa]);
         self.write_at(self.partition_lba, &boot)?;
         self.write_at(self.partition_lba + 6, &boot)?;
@@ -466,27 +486,15 @@ impl<T: Write + Seek> Fat32Writer<T> {
         let mut info = [0u8; 512];
         info[0..4].copy_from_slice(&0x4161_5252u32.to_le_bytes());
         info[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes());
-        let free = self.clusters.saturating_sub(self.next_free as u64 - 3);
+        let free = self.clusters.saturating_sub(self.next_free as u64 - 2);
         info[488..492].copy_from_slice(&(free.min(u32::MAX as u64) as u32).to_le_bytes());
-        info[492..496].copy_from_slice(&self.next_free.to_le_bytes());
+        let next_free = if free > 0 { self.next_free } else { u32::MAX };
+        info[492..496].copy_from_slice(&next_free.to_le_bytes());
         info[508..512].copy_from_slice(&0xaa55_0000u32.to_le_bytes());
         self.write_at(self.partition_lba + 1, &info)?;
         self.write_at(self.partition_lba + 7, &info)?;
         Ok(())
     }
-}
-
-fn read_at<R: Read + Seek>(reader: &mut R, offset: u64, buffer: &mut [u8]) -> Result<()> {
-    reader.seek(SeekFrom::Start(offset))?;
-    let mut filled = 0;
-    while filled < buffer.len() {
-        let read = reader.read(&mut buffer[filled..])?;
-        if read == 0 {
-            return Err(FortunaError::InvalidImage("ISO оборвался при чтении файла".to_string()));
-        }
-        filled += read;
-    }
-    Ok(())
 }
 
 fn choose_cluster_size(partition_sectors: u64) -> u64 {
@@ -518,12 +526,15 @@ fn lfn_entry(order: u8, chars: &[u16], checksum: u8) -> [u8; 32] {
     entry[11] = 0x0f;
     entry[12] = 0;
     entry[13] = checksum;
-    entry[26..28].copy_from_slice(&[0xff, 0xff]);
+    entry[26..28].fill(0);
     let slots: [(usize, usize); 3] = [(1, 5), (14, 6), (28, 2)];
     let mut position = 0;
     for (start, capacity) in slots {
         for index in 0..capacity {
-            let value = chars.get(position).copied().unwrap_or(0xffff);
+            let value = chars
+                .get(position)
+                .copied()
+                .unwrap_or(if position == chars.len() { 0 } else { 0xffff });
             entry[start + index * 2..start + index * 2 + 2].copy_from_slice(&value.to_le_bytes());
             position += 1;
         }

@@ -1,56 +1,144 @@
-//! План разбиения install.wim на .swm-части для FAT32.
-//! Внимание: базовая реализация проставляет корректные поля заголовка WIM
-//! (SPANNED, номер части, число частей), но не переписывает смещения в
-//! lookup-таблице. Для большинства современных Windows-образов этого
-//! достаточно, однако результат стоит проверить перед релизом.
+//! Разбиение WIM штатными инструментами с подготовкой до записи на диск.
 
-pub const MAX_SWM_BYTES: u64 = 3_800_000_000;
+use crate::send;
+use fortuna_core::{FortunaError, Result, WriteEvent};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-#[derive(Debug, Clone)]
-pub struct WimPart {
-    pub name: String,
-    pub offset: u64,
-    pub size: u64,
-    pub part: u16,
-    pub total: u16,
+pub struct SplitImage {
+    _directory: tempfile::TempDir,
+    pub parts: Vec<(String, PathBuf, u64)>,
 }
 
-pub fn plan_wim_split(size: u64, max_part: u64) -> Vec<WimPart> {
-    let max_part = max_part.max(1);
-    let total = ((size + max_part - 1) / max_part).max(1).min(u16::MAX as u64) as u16;
-    (0..total)
-        .map(|index| {
-            let part = index + 1;
-            let offset = index as u64 * max_part;
-            let part_size = size.saturating_sub(offset).min(max_part);
-            let name = if index == 0 {
-                "sources/install.swm".to_string()
-            } else {
-                format!("sources/install{}.swm", part)
-            };
-            WimPart {
-                name,
-                offset,
-                size: part_size,
-                part,
-                total,
-            }
-        })
-        .collect()
-}
+#[cfg(windows)]
+fn split_command(source: &Path, output: &Path) -> Command {
+    use std::os::windows::process::CommandExt;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn splits_into_named_parts() {
-        let parts = plan_wim_split(9_000_000_000, 4_000_000_000);
-        assert_eq!(parts.len(), 3);
-        assert_eq!(parts[0].name, "sources/install.swm");
-        assert_eq!(parts[1].name, "sources/install2.swm");
-        assert_eq!(parts[2].name, "sources/install3.swm");
-        assert_eq!(parts[2].size, 1_000_000_000);
-        assert!(parts.iter().all(|part| part.total == 3));
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let mut command = Command::new(PathBuf::from(system_root).join("System32/dism.exe"));
+    command.creation_flags(0x0800_0000).arg("/Split-Image");
+    for (option, path) in [("/ImageFile:", source), ("/SWMFile:", output)] {
+        let mut arg = std::ffi::OsString::from(option);
+        arg.push(path);
+        command.arg(arg);
     }
+    command.arg("/FileSize:3800");
+    command
+}
+
+#[cfg(not(windows))]
+fn split_command(source: &Path, output: &Path) -> Command {
+    let mut command = Command::new("/usr/bin/wimlib-imagex");
+    command.arg("split").arg(source).arg(output).arg("3800");
+    command
+}
+
+pub fn split(
+    iso: &mut impl Read,
+    size: u64,
+    on_event: &mut impl FnMut(WriteEvent) -> ControlFlow<()>,
+) -> Result<SplitImage> {
+    send(
+        on_event,
+        WriteEvent::Message("Подготовка install.wim для разбиения".into()),
+    )?;
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("install.wim");
+    let output = directory.path().join("install.swm");
+    let mut extracted = File::create(&source)?;
+    let mut buffer = vec![0; 1024 * 1024];
+    let mut remaining = size;
+    while remaining > 0 {
+        let count = remaining.min(buffer.len() as u64) as usize;
+        iso.read_exact(&mut buffer[..count])?;
+        extracted.write_all(&buffer[..count])?;
+        remaining -= count as u64;
+        send(
+            on_event,
+            WriteEvent::Progress(fortuna_core::Progress {
+                stage: fortuna_core::WriteStage::Preparing,
+                written: size - remaining,
+                total: size,
+                bytes_per_sec: 0.0,
+            }),
+        )?;
+    }
+    drop(extracted);
+    send(
+        on_event,
+        WriteEvent::Message("Разбиение install.wim".into()),
+    )?;
+    let mut child = split_command(&source, &output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            FortunaError::InvalidImage(format!("не запустился инструмент разбиения WIM: {error}"))
+        })?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(status)) => {
+                return Err(FortunaError::InvalidImage(format!(
+                    "ошибка разбиения WIM: {status}"
+                )));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        }
+        if on_event(WriteEvent::Progress(fortuna_core::Progress {
+            stage: fortuna_core::WriteStage::Preparing,
+            written: 0,
+            total: 0,
+            bytes_per_sec: 0.0,
+        }))
+        .is_break()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(FortunaError::Cancelled);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    let mut parts = Vec::new();
+    for entry in fs::read_dir(directory.path())? {
+        let entry = entry?;
+        if entry
+            .path()
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("swm"))
+        {
+            let size = entry.metadata()?.len();
+            let name = entry.file_name();
+            if size == 0 || size > u32::MAX as u64 || !entry.file_type()?.is_file() {
+                return Err(FortunaError::InvalidImage(
+                    "инструмент вернул недопустимую часть SWM".into(),
+                ));
+            }
+            parts.push((
+                format!("sources/{}", name.to_string_lossy()),
+                entry.path(),
+                size,
+            ));
+        }
+    }
+    if !parts.iter().any(|(_, path, _)| path == &output) {
+        return Err(FortunaError::InvalidImage(
+            "инструмент не создал install.swm".into(),
+        ));
+    }
+    Ok(SplitImage {
+        _directory: directory,
+        parts,
+    })
 }
