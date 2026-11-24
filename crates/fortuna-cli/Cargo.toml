@@ -20,3 +20,4 @@ fortuna-boot.workspace = true
 fortuna-platform.workspace = true
 fortuna-updater.workspace = true
 fortuna-log.workspace = true
+fortuna-writer.workspace = true

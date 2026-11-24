@@ -2,8 +2,8 @@
 
 use clap::{Parser, ValueEnum};
 use fortuna_core::{
-    format_size, write_dd_to_path, write_iso_stub, FortunaError, HashAlgorithm, PartitionScheme,
-    Result, TargetFs, WriteEvent, WriteMode, WriteOptions,
+    format_size, FortunaError, HashAlgorithm, PartitionScheme, Result, TargetFs, WriteEvent,
+    WriteMode, WriteOptions,
 };
 use std::io::{self, Write};
 use std::ops::ControlFlow;
@@ -180,41 +180,42 @@ fn run(cli: Cli) -> Result<()> {
         wim_split: !cli.no_wim_split,
     };
 
-    match options.mode {
-        WriteMode::Dd => {
-            let report = write_dd_to_path(&image_path, &device.path, &options, |event| {
-                match event {
-                    WriteEvent::Progress(progress) => {
-                        let percent = progress.fraction() * 100.0;
-                        print!(
-                            "\r{}: {percent:5.1}% ({} / {})",
-                            progress.stage,
-                            format_size(progress.written),
-                            format_size(progress.total)
-                        );
-                        let _ = io::stdout().flush();
-                    }
-                    WriteEvent::Message(message) => println!("\n{message}"),
-                    WriteEvent::Finished(_) => println!(),
-                    WriteEvent::Failed(message) => println!("\n{message}"),
-                    WriteEvent::Cancelled => println!("\nОтменено"),
+    let report = fortuna_writer::write_image(
+        &image_path,
+        &device.path,
+        device.size,
+        &options,
+        |event| {
+            match event {
+                WriteEvent::Progress(progress) => {
+                    let percent = progress.fraction() * 100.0;
+                    print!(
+                        "\r{}: {percent:5.1}% ({} / {})",
+                        progress.stage,
+                        format_size(progress.written),
+                        format_size(progress.total)
+                    );
+                    let _ = io::stdout().flush();
                 }
-                ControlFlow::Continue(())
-            })?;
-            println!(
-                "Готово: {} за {:.1} c, {}/с{}",
-                format_size(report.bytes),
-                report.elapsed.as_secs_f64(),
-                format_size(report.average_speed as u64),
-                report
-                    .hash
-                    .map(|hash| format!("\nSHA/MD5: {hash}"))
-                    .unwrap_or_default()
-            );
-            Ok(())
-        }
-        WriteMode::Iso => Err(write_iso_stub()),
-    }
+                WriteEvent::Message(message) => println!("\n{message}"),
+                WriteEvent::Finished(_) => println!(),
+                WriteEvent::Failed(message) => println!("\n{message}"),
+                WriteEvent::Cancelled => println!("\nОтменено"),
+            }
+            ControlFlow::Continue(())
+        },
+    )?;
+    println!(
+        "Готово: {} за {:.1} c, {}/с{}",
+        format_size(report.bytes),
+        report.elapsed.as_secs_f64(),
+        format_size(report.average_speed as u64),
+        report
+            .hash
+            .map(|hash| format!("\nSHA/MD5: {hash}"))
+            .unwrap_or_default()
+    );
+    Ok(())
 }
 
 fn confirm(device: &str, image: &str) -> Result<bool> {

@@ -8,10 +8,13 @@ use std::path::Path;
 
 const SECTOR: usize = 2048;
 
+/// Запись каталога ISO9660: путь, номер сектора (LBA), размер и признак каталога.
 #[derive(Debug, Clone)]
-struct DirEntry {
-    path: String,
-    size: u64,
+pub struct IsoEntry {
+    pub path: String,
+    pub extent: u64,
+    pub size: u64,
+    pub is_dir: bool,
 }
 
 /// Определить тип образа и собрать информацию для интерфейса.
@@ -104,6 +107,35 @@ pub fn inspect(path: &Path) -> Result<ImageInfo> {
     })
 }
 
+/// Все записи каталогов ISO — используются при копировании на флешку.
+pub fn list_entries(path: &Path) -> Result<Vec<IsoEntry>> {
+    let mut file = File::open(path)?;
+    let mut descriptor = [0u8; SECTOR];
+    file.seek(SeekFrom::Start(16 * SECTOR as u64))?;
+    if file.read(&mut descriptor)? < SECTOR || &descriptor[1..6] != b"CD001" {
+        return Err(FortunaError::InvalidImage(
+            "не ISO9660-образ: список записей недоступен".to_string(),
+        ));
+    }
+    let sector_size = u16::from_be_bytes([descriptor[128], descriptor[129]]) as usize;
+    let sector_size = if sector_size == 0 { SECTOR } else { sector_size };
+    let root = &descriptor[156..190];
+    let root_extent = u32::from_le_bytes(root[2..6].try_into().unwrap()) as u64;
+    let root_size = u32::from_le_bytes(root[10..14].try_into().unwrap()) as u64;
+
+    let mut entries = Vec::new();
+    walk(
+        &mut file,
+        root_extent,
+        root_size,
+        sector_size,
+        "",
+        &mut entries,
+        0,
+    )?;
+    Ok(entries)
+}
+
 /// Обход каталогов ISO9660 по record-структурам (ограничиваем глубину и число записей).
 fn walk(
     file: &mut File,
@@ -111,7 +143,7 @@ fn walk(
     size: u64,
     sector_size: usize,
     prefix: &str,
-    out: &mut Vec<DirEntry>,
+    out: &mut Vec<IsoEntry>,
     depth: usize,
 ) -> Result<()> {
     if depth > 8 || out.len() > 20_000 || size == 0 {
@@ -152,9 +184,11 @@ fn walk(
         let child_extent = u32::from_le_bytes(record[2..6].try_into().unwrap()) as u64;
         let child_size = u32::from_le_bytes(record[10..14].try_into().unwrap()) as u64;
 
-        out.push(DirEntry {
+        out.push(IsoEntry {
             path: path.clone(),
+            extent: child_extent,
             size: child_size,
+            is_dir,
         });
         if is_dir {
             walk(

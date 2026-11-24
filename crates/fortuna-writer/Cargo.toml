@@ -1,0 +1,12 @@
+[package]
+name = "fortuna-writer"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fortuna-core.workspace = true
+fortuna-image.workspace = true
+fortuna-boot.workspace = true

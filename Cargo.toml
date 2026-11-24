@@ -10,6 +10,7 @@ members = [
     "crates/fortuna-updater",
     "crates/fortuna-log",
     "crates/fortuna-cli",
+    "crates/fortuna-writer",
     "apps/fortuna-gui",
 ]
 
@@ -31,6 +32,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 sha2 = "0.10"
 md-5 = "0.10"
+crc32fast = "1"
 flume = "0.12"
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
@@ -48,3 +50,4 @@ fortuna-platform = { path = "crates/fortuna-platform" }
 fortuna-i18n = { path = "crates/fortuna-i18n" }
 fortuna-updater = { path = "crates/fortuna-updater" }
 fortuna-log = { path = "crates/fortuna-log" }
+fortuna-writer = { path = "crates/fortuna-writer" }

@@ -1,4 +1,5 @@
 /target/
+/third_lib/
 **/*.rs.bk
 *.pdb
 fortuna.log

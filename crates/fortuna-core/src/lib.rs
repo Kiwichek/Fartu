@@ -12,4 +12,4 @@ pub use types::{
     format_size, DeviceInfo, HashAlgorithm, ImageInfo, ImageKind, PartitionScheme, Progress,
     TargetFs, WriteEvent, WriteMode, WriteOptions, WriteReport, WriteStage,
 };
-pub use writer::{write_dd, write_dd_to_path, write_iso_stub, write_report};
+pub use writer::{write_dd, write_dd_to_path, write_report};

@@ -1,7 +1,7 @@
 use eframe::egui;
 use flume::{Receiver, Sender};
 use fortuna_core::{
-    format_size, save_settings, write_dd_to_path, write_iso_stub, AppSettings,
+    format_size, save_settings, AppSettings,
     DeviceInfo, HashAlgorithm, ImageInfo, PartitionScheme, Progress, TargetFs, WriteEvent,
     WriteMode, WriteOptions, WriteReport,
 };
@@ -139,12 +139,6 @@ impl FortunaApp {
             self.status = self.text("select_device_first").to_string();
             return;
         };
-        if self.settings.mode == WriteMode::Iso {
-            let error = write_iso_stub();
-            self.status = format!("{}: {error}", self.text("write_failed"));
-            self.push_log(self.status.clone());
-            return;
-        }
         if !self.elevated {
             self.status = self.text("not_elevated_hint").to_string();
             return;
@@ -164,18 +158,25 @@ impl FortunaApp {
         let options = self.options();
         let source = image.path.clone();
         let target = device.path.clone();
+        let target_size = device.size;
 
         std::thread::spawn(move || {
-            let result = write_dd_to_path(&source, &target, &options, move |event| {
-                let should_stop = cancel.load(Ordering::Relaxed)
-                    && matches!(event, WriteEvent::Progress(_));
-                let _ = tx_for_callback.send(event);
-                if should_stop {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            });
+            let result = fortuna_writer::write_image(
+                &source,
+                &target,
+                target_size,
+                &options,
+                move |event| {
+                    let should_stop = cancel.load(Ordering::Relaxed)
+                        && matches!(event, WriteEvent::Progress(_));
+                    let _ = tx_for_callback.send(event);
+                    if should_stop {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                },
+            );
             if let Err(error) = result {
                 let event = if matches!(error, fortuna_core::FortunaError::Cancelled) {
                     WriteEvent::Cancelled

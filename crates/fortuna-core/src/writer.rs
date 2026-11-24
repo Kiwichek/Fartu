@@ -224,11 +224,6 @@ pub fn write_dd_to_path(
     )
 }
 
-/// Заглушка ISO-режима до этапа 4 (разметка, ФС, загрузчики, .swm).
-pub fn write_iso_stub() -> FortunaError {
-    FortunaError::NotImplemented("ISO-запись появится в этапе 4")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1371,7 +1371,10 @@ dependencies = [
 name = "fortuna-boot"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "fortuna-core",
+ "fortuna-image",
+ "tempfile",
 ]
 
 [[package]]
@@ -1386,6 +1389,7 @@ dependencies = [
  "fortuna-log",
  "fortuna-platform",
  "fortuna-updater",
+ "fortuna-writer",
  "tracing",
 ]
 
@@ -1424,6 +1428,7 @@ dependencies = [
  "fortuna-log",
  "fortuna-platform",
  "fortuna-updater",
+ "fortuna-writer",
  "rfd",
  "tracing",
 ]
@@ -1465,6 +1470,15 @@ dependencies = [
  "fortuna-core",
  "reqwest",
  "serde_json",
+]
+
+[[package]]
+name = "fortuna-writer"
+version = "0.1.0"
+dependencies = [
+ "fortuna-boot",
+ "fortuna-core",
+ "fortuna-image",
 ]
 
 [[package]]
