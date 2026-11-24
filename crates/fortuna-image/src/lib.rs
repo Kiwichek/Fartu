@@ -104,13 +104,7 @@ pub fn inspect(path: &Path) -> Result<ImageInfo> {
             || lower.contains("syslinux/")
     });
 
-    let kind = if wim.is_some()
-        || entries.iter().any(|entry| {
-            !entry.is_dir
-                && ["sources/install.esd", "sources/boot.wim"]
-                    .iter()
-                    .any(|name| entry.path.eq_ignore_ascii_case(name))
-        }) {
+    let kind = if looks_windows(&entries) {
         ImageKind::WindowsIso
     } else if uefi_boot || looks_linux {
         ImageKind::LinuxIso
@@ -159,6 +153,22 @@ fn raw_image(path: &Path, size: u64, note: String) -> ImageInfo {
         uefi_boot: false,
         notes: vec![note],
     }
+}
+
+/// Признаки установщика Windows. Не все образы кладут WIM в `sources/` —
+/// компактные сборки используют `boot/boot.wim` и `bootmgr` в корне.
+fn looks_windows(entries: &[IsoEntry]) -> bool {
+    entries.iter().any(|entry| {
+        if entry.is_dir {
+            return false;
+        }
+        let lower = entry.path.to_ascii_lowercase();
+        lower == "sources/install.wim"
+            || lower == "sources/install.esd"
+            || lower.ends_with("/boot.wim")
+            || lower == "bootmgr"
+            || lower == "bootmgr.efi"
+    })
 }
 
 /// Все записи каталогов ISO — используются при копировании на флешку.
@@ -495,6 +505,32 @@ mod tests {
         let info = inspect(file.path()).unwrap();
         assert_eq!(info.kind, ImageKind::RawImage);
         assert!(!info.notes.is_empty());
+    }
+
+    #[test]
+    fn detects_windows_layout_without_sources_directory() {
+        let entries = vec![
+            IsoEntry {
+                path: "bootmgr".into(),
+                ranges: Vec::new(),
+                size: 0,
+                is_dir: false,
+            },
+            IsoEntry {
+                path: "boot/boot.wim".into(),
+                ranges: Vec::new(),
+                size: 0,
+                is_dir: false,
+            },
+        ];
+        assert!(looks_windows(&entries));
+        let linux = vec![IsoEntry {
+            path: "live/vmlinuz".into(),
+            ranges: Vec::new(),
+            size: 0,
+            is_dir: false,
+        }];
+        assert!(!looks_windows(&linux));
     }
 
     #[test]

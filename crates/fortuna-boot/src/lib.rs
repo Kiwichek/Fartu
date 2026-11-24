@@ -13,7 +13,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn send(callback: &mut impl FnMut(WriteEvent) -> ControlFlow<()>, event: WriteEvent) -> Result<()> {
     if callback(event).is_break() {
@@ -86,7 +86,6 @@ pub fn write_iso(
     fat.allocate()?;
 
     timings.preparation = started.elapsed() - timings.wim.unwrap_or_default();
-    let hash_started = Instant::now();
     // Хэш всего образа считается в отдельном потоке на независимом дескрипторе:
     // проход перекрывается с копированием файлов. try_clone() делит указатель
     // чтения между дескрипторами, поэтому открываем файл заново.
@@ -99,14 +98,16 @@ pub fn write_iso(
         let cancel = Arc::clone(&cancel_hash);
         let algorithm = options.hash;
         Some(std::thread::Builder::new().name("fortuna-iso-hash".into()).spawn(move || {
-            fortuna_core::hash_file(&mut hash_iso, algorithm, &mut |event| {
+            let started = Instant::now();
+            let hash = fortuna_core::hash_file(&mut hash_iso, algorithm, &mut |event| {
                 if cancel.load(Ordering::Relaxed) {
                     ControlFlow::Break(())
                 } else {
                     let _ = hash_tx.send(event);
                     ControlFlow::Continue(())
                 }
-            })
+            });
+            (hash, started.elapsed())
         })?)
     };
 
@@ -134,10 +135,15 @@ pub fn write_iso(
         // Отмена или ошибка записи: останавливаем хэш, чтобы не читать образ зря.
         cancel_hash.store(true, Ordering::Relaxed);
     }
+    let mut hash_elapsed = Duration::ZERO;
     let hash = match hash_thread {
-        Some(thread) if result.is_ok() => thread.join().map_err(|_| {
-            FortunaError::Io(std::io::Error::other("поток хэширования ISO завершился паникой"))
-        })??,
+        Some(thread) if result.is_ok() => {
+            let (hash, elapsed) = thread.join().map_err(|_| {
+                FortunaError::Io(std::io::Error::other("поток хэширования ISO завершился паникой"))
+            })?;
+            hash_elapsed = elapsed;
+            hash?
+        }
         Some(thread) => {
             let _ = thread.join();
             None
@@ -147,8 +153,9 @@ pub fn write_iso(
     while let Ok(event) = hash_rx.try_recv() {
         let _ = send(&mut on_event, event);
     }
+    // Время самого хэша, а не ожидание join после копирования и проверки.
     if options.hash != HashAlgorithm::None {
-        timings.image_hash = Some(hash_started.elapsed());
+        timings.image_hash = Some(hash_elapsed);
     }
     let bytes = result?;
     drop(fat);
